@@ -1,71 +1,27 @@
 #!/usr/bin/python3
-"""One-time import of the CSVs in output_scraper/ into a SQLite database
-with three tables (matches, training, narvaro) holding the full scrape
-history, instead of one CSV per (season, year) with training/narvaro
-hand-copied across season siblings. See the migration plan for the
-schema rationale and the checksum-based dedup this script relies on.
+"""One-time (or occasional) import of the CSVs in output_scraper/ into the
+SQLite database sportadmin_scraper.py now writes directly - useful for
+bootstrapping from CSVs scraped before the database-backed pipeline
+existed, or for folding in a CSV produced some other way. Schema and the
+actual insert/upsert logic live in sportadmin_db.py, shared with the
+scraper/analyzer/classify_absences.py.
 
-Does not touch sportadmin_scraper.py/sportadmin_analyzer.py — this is
-the data-layer migration only; reading from the database is a separate,
-later change.
+output_scraper/'s training/Närvaro CSVs are hand-copied across every
+season sibling for a given year (byte-identical, verified by checksum);
+matches files are genuine per-season scrapes. Training/Närvaro files are
+grouped by content checksum first so a re-copied season sibling is only
+ever read once, never concatenated in.
 """
 
 import argparse
 import collections
 import csv
-import datetime
 import glob
 import hashlib
 import os
-import sqlite3
 
 import sportadmin_analyzer as sa
-
-
-SCHEMA = """
-CREATE TABLE matches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date TEXT NOT NULL,
-    year INTEGER NOT NULL,
-    season TEXT,
-    match_number TEXT NOT NULL,
-    series_name TEXT NOT NULL,
-    player_name TEXT NOT NULL,
-    report_state TEXT NOT NULL,
-    location TEXT,
-    UNIQUE(match_number, player_name)
-);
-CREATE INDEX idx_matches_season_year ON matches(season, year);
-CREATE INDEX idx_matches_player ON matches(player_name);
-
-CREATE TABLE training (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date TEXT NOT NULL,
-    iso_year INTEGER NOT NULL,
-    iso_week INTEGER NOT NULL,
-    weekday INTEGER NOT NULL,
-    activity_id TEXT NOT NULL,
-    activity_name TEXT NOT NULL,
-    player_name TEXT NOT NULL,
-    state TEXT NOT NULL,
-    location TEXT,
-    excused TEXT NOT NULL DEFAULT '',
-    comment TEXT,
-    UNIQUE(activity_id, player_name)
-);
-CREATE INDEX idx_training_isoweek ON training(iso_year, iso_week);
-CREATE INDEX idx_training_player ON training(player_name);
-
-CREATE TABLE narvaro (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date TEXT NOT NULL,
-    activity_id TEXT NOT NULL,
-    player_name TEXT NOT NULL,
-    state TEXT NOT NULL
-);
-CREATE INDEX idx_narvaro_date_player ON narvaro(date, player_name);
-CREATE INDEX idx_narvaro_activity ON narvaro(activity_id);
-"""
+import sportadmin_db
 
 
 def md5_of(path):
@@ -91,115 +47,78 @@ def pick_representative(paths):
     copies) - else the alphabetically first (paths is already sorted)."""
     for path in paths:
         name = os.path.basename(path)
-        if not any(season in name for season in sa.SEASONS):
+        if not any(season in name for season in sportadmin_db.SEASONS):
             return path
     return paths[0]
 
 
-def detect_row_season(series_name):
-    for season in sa.SEASONS:
-        if season in series_name:
-            return season
-    return None
-
-
 def import_matches(conn, scraper_dir):
     files = sa.resolve_input_files(scraper_dir)
-    inserted = 0
-    skipped = 0
+    total = 0
     for path in files:
+        rows = []
         with open(path, newline="") as f:
             reader = csv.reader(f, delimiter=",", quotechar="|", quoting=csv.QUOTE_MINIMAL)
             for row in reader:
                 if len(row) < 6:
                     continue
-                date_str, match_number, series_name, player_name, report_state, location = row[:6]
-                year = datetime.datetime.strptime(date_str, "%Y-%m-%d").year
-                season = detect_row_season(series_name)
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO matches "
-                    "(date, year, season, match_number, series_name, player_name, "
-                    " report_state, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (date_str, year, season, match_number, series_name, player_name,
-                     report_state, location))
-                if cur.rowcount:
-                    inserted += 1
-                else:
-                    skipped += 1
-        print(f"  matches: {path} -> {sum(1 for _ in open(path))} rows read")
-    if skipped:
-        print(f"  WARNING: {skipped} match row(s) skipped as duplicate "
-              f"(match_number, player_name) keys - unexpected, investigate")
-    return inserted
+                rows.append(row[:6])
+        sportadmin_db.upsert_matches(conn, rows)
+        total += len(rows)
+        print(f"  matches: {path} -> {len(rows)} rows read")
+    return total
 
 
 def import_training(conn, scraper_dir):
     paths = glob.glob(os.path.join(scraper_dir, "*_training.csv"))
     groups = group_by_checksum(paths)
-    inserted = 0
-    skipped = 0
+    total = 0
     for checksum, members in groups.items():
         rep = pick_representative(members)
         print(f"  training group ({checksum[:8]}): {sorted(os.path.basename(p) for p in members)} "
               f"-> loading {os.path.basename(rep)}")
+        rows = []
         with open(rep, newline="") as f:
             reader = csv.reader(f, delimiter=",", quotechar="|", quoting=csv.QUOTE_MINIMAL)
             for row in reader:
-                if len(row) == 7:
-                    date_str, activity_id, activity_name, player_name, state, location, comment = row
-                    excused = ""
-                else:
-                    if len(row) < 8:
-                        row = row + [""] * (8 - len(row))
-                    date_str, activity_id, activity_name, player_name, state, location, excused, comment = row[:8]
-                date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
-                iso_year, iso_week, iso_weekday = date.isocalendar()
-                weekday = iso_weekday - 1
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO training "
-                    "(date, iso_year, iso_week, weekday, activity_id, activity_name, "
-                    " player_name, state, location, excused, comment) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (date_str, iso_year, iso_week, weekday, activity_id, activity_name,
-                     player_name, state, location, excused, comment))
-                if cur.rowcount:
-                    inserted += 1
-                else:
-                    skipped += 1
-    if skipped:
-        print(f"  WARNING: {skipped} training row(s) skipped as duplicate "
-              f"(activity_id, player_name) keys - unexpected, investigate")
-    return inserted
+                rows.append(row)
+        sportadmin_db.upsert_training(conn, rows)
+        total += len(rows)
+    return total
 
 
 def import_narvaro(conn, scraper_dir):
     paths = glob.glob(os.path.join(scraper_dir, "*_narvaro.csv"))
     groups = group_by_checksum(paths)
-    inserted = 0
+    total_read = 0
+    total_inserted = 0
     conflicting_keys = 0
     for checksum, members in groups.items():
         rep = pick_representative(members)
         print(f"  narvaro group ({checksum[:8]}): {sorted(os.path.basename(p) for p in members)} "
               f"-> loading {os.path.basename(rep)}")
+        rows = []
         states_by_key = collections.defaultdict(set)
         with open(rep, newline="") as f:
             reader = csv.reader(f, delimiter=",", quotechar="|", quoting=csv.QUOTE_MINIMAL)
             for row in reader:
                 if len(row) < 4:
                     continue
-                date_str, activity_id, player_name, state = row[:4]
-                states_by_key[(activity_id, player_name)].add(state)
-                conn.execute(
-                    "INSERT INTO narvaro (date, activity_id, player_name, state) "
-                    "VALUES (?, ?, ?, ?)",
-                    (date_str, activity_id, player_name, state))
-                inserted += 1
+                rows.append(row[:4])
+                states_by_key[(row[1], row[2])].add(row[3])
+        total_read += len(rows)
+        total_inserted += sportadmin_db.upsert_narvaro(conn, rows)
         conflicting_keys += sum(1 for states in states_by_key.values() if len(states) > 1)
+    collapsed = total_read - total_inserted
+    if collapsed:
+        print(f"  NOTE: {collapsed} exact-repeat narvaro row(s) collapsed "
+              f"(same date/activity_id/player_name/state seen twice)")
     if conflicting_keys:
         print(f"  NOTE: {conflicting_keys} (activity_id, player_name) key(s) have "
-              f"conflicting present/absent states in the source data - both rows "
-              f"kept as-is (no uniqueness enforced on narvaro; see migration plan)")
-    return inserted
+              f"conflicting present/absent states in the source data - both kept "
+              f"as distinct rows (narvaro's unique key includes `state`; see "
+              f"sportadmin_db.py's module docstring)")
+    return total_inserted
 
 
 def main():
@@ -219,8 +138,7 @@ def main():
             raise SystemExit(f"ERROR: {db_path!r} already exists - pass --overwrite to replace it")
         os.remove(db_path)
 
-    conn = sqlite3.connect(db_path)
-    conn.executescript(SCHEMA)
+    conn = sportadmin_db.connect(db_path)
 
     print("Importing matches...")
     n_matches = import_matches(conn, args.scraper_dir)

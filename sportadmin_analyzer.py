@@ -19,9 +19,8 @@ import glob
 
 from settings import load_settings
 import generate_index
-
-
-SEASONS = ("vår", "höst", "vinter")
+import sportadmin_db
+from sportadmin_db import SEASONS
 
 
 class NoMatchingSeasonError(Exception):
@@ -159,10 +158,47 @@ class SportadminGamesAnalyzer:
 
 
     def load(self, filename):
+        """CSV-backed: read every row via the csv module (correct handling
+        of the |-quoted embedded commas in series names/locations), then
+        hand off to _build_match_df() for the enrichment/filtering/
+        DataFrame-building that's shared with the SQLite-backed
+        load_from_db() below."""
+        with open(filename, newline='') as csvfile:
+            reader = csv.reader(csvfile, delimiter=',', quotechar='|', quoting=csv.QUOTE_MINIMAL)
+            rows = list(reader)
 
-        #
-        # Read all data and add some calculated columns
-        #
+        season = getattr(self.args, "season", None)
+        self._build_match_df(rows, season, lambda: detect_seasons(filename))
+
+
+    def load_from_db(self, conn, season, year):
+        """SQLite-backed equivalent of load(filename). Unlike --season
+        against a CSV (which filters rows within one already-selected
+        file), season/year here are what SELECT which rows to pull in the
+        first place - both are required (see __main__), there's no
+        "analyze the whole table at once" mode."""
+        rows = conn.execute(
+            "SELECT date, match_number, series_name, player_name, "
+            "report_state, location FROM matches WHERE season=? AND year=? "
+            "ORDER BY date", (season, year)).fetchall()
+
+        def get_available():
+            return {r[0] for r in conn.execute(
+                "SELECT DISTINCT season FROM matches WHERE year=?", (year,))}
+
+        self._build_match_df(rows, season, get_available)
+
+
+    def _build_match_df(self, rows, season, get_available_seasons):
+        """rows: iterable of [date_str, match_number, series_name,
+        player_name, report_state, location] (location may be missing for
+        older data; a CSV row is a list, a DB row a tuple - both accepted).
+        season: the value --season would have (CSV mode) or the season
+        this DB query already selected for (DB mode) - None means "analyze
+        everything given," matching every row's own season instead of a
+        specific one. get_available_seasons: zero-arg callable returning
+        the seasons actually present, used only for the diagnostic message
+        when season filters out every row."""
 
         # --home-locations gives one or more regex fragments; a match's
         # location counts as "home" if it matches any of them, else "away".
@@ -170,87 +206,67 @@ class SportadminGamesAnalyzer:
         home_locations = getattr(self.args, "home_locations", None) or []
         home_pattern = re.compile("|".join(home_locations)) if home_locations else None
 
-        with open(filename, newline='') as csvfile:
+        data = []
+        for row in rows:
+            row = list(row)
 
-            data = []
+            # older CSVs (scraped before "location" was added) have only
+            # 5 fields; pad so the column count always matches header
+            if len(row) < 6:
+                row.append("")
 
-            reader = csv.reader(csvfile, delimiter=',', quotechar='|', quoting=csv.QUOTE_MINIMAL)
-            # by using the csv module to read the file
-            # we get back correct quotations and delimiters
+            # create week number
+            week_num = datetime.date.fromisoformat(row[0]).isocalendar()[1]
 
-            for row in reader:
-                # separate ReportState into separate columns
-                #cols = [0] * 6
-                #cols[int(row[-1])-1] = 1
-                #row.extend(cols)
+            # convert to date
+            date = datetime.datetime.strptime(row[0], "%Y-%m-%d")
 
-                # older CSVs (scraped before "location" was added) have only
-                # 5 fields; pad so the column count always matches header
-                if len(row) < 6:
-                    row.append("")
+            # extract the series differentiator. The district name is
+            # sometimes prefixed with a birth-year infix, e.g.
+            # "P12 (f.2014) Sydvästra A1, vinter" instead of the plain
+            # "P12 Nordvästra A, vår" - the infix is optional.
+            series = re.sub(r"[PF][0-9]{2} (?:\(f\.[0-9]{4}\) )?[A-Ö-a-ö]+ ([A-D][1-5]?), (vår|höst|vinter)", r"\g<1>", row[2])
 
-                # create week number
-                week_num = datetime.date.fromisoformat(row[0]).isocalendar()[1]
+            # remove trailing comment with syntax "<first name> [middle name] <last name> - <comment>"
+            row[3] = re.sub(r"(.*) - .*", r"\g<1>", row[3])
 
-                # convert to date
-                date = datetime.datetime.strptime(row[0], "%Y-%m-%d")
+            # create verbose report state
+            report_state  = row[4]
 
-                # extract the series differentiator. The district name is
-                # sometimes prefixed with a birth-year infix, e.g.
-                # "P12 (f.2014) Sydvästra A1, vinter" instead of the plain
-                # "P12 Nordvästra A, vår" - the infix is optional.
-                series = re.sub(r"[PF][0-9]{2} (?:\(f\.[0-9]{4}\) )?[A-Ö-a-ö]+ ([A-D][1-5]?), (vår|höst|vinter)", r"\g<1>", row[2])
+            # home vs away, based on --home-locations against the venue
+            home_away = "home" if home_pattern and home_pattern.search(row[5]) else "away"
 
-                # remove trailing comment with syntax "<first name> [middle name] <last name> - <comment>"
-                row[3] = re.sub(r"(.*) - .*", r"\g<1>", row[3])
+            # add new columns
+            row.insert(0, date)
+            row.insert(1, week_num)
+            row.insert(2, report_state)
+            row.insert(3, series)
+            row.insert(4, home_away)
+            data.append(row)
 
-                # create verbose report state
-                #report_state = ReportState(int(row[4]))
-                report_state  = row[4]
+        # "date_str" (not "date" - the parsed datetime prepended below
+        # already claims that name; a duplicate column label would make
+        # df["date"] return a DataFrame instead of a Series).
+        header = ["date_str", "match number", "series name", "player name", "report state", "location"]
+        header.insert(0, "date")
+        header.insert(1, "week")
+        header.insert(2, "ReportState")
+        header.insert(3, "series")
+        header.insert(4, "home_away")
 
-                # home vs away, based on --home-locations against the venue
-                home_away = "home" if home_pattern and home_pattern.search(row[5]) else "away"
-
-                header = []
-                # add new columns
-                row.insert(0, date)
-                row.insert(1, week_num)
-                row.insert(2, report_state)
-                row.insert(3, series)
-                row.insert(4, home_away)
-                data.append(row)
-
-            #header = ["date", "match number", "series name", "player name", "ReportState", "available", "not available", "not reported", "coming", "not coming", "not answered"]
-            # "date_str" (not "date" - the parsed datetime prepended below
-            # already claims that name; a duplicate column label would make
-            # df["date"] return a DataFrame instead of a Series).
-            header = ["date_str", "match number", "series name", "player name", "report state", "location"]
-            header.insert(0, "date")
-            header.insert(1, "week")
-            header.insert(2, "ReportState")
-            header.insert(3, "series")
-            header.insert(4, "home_away")
-
-        # filter on season, if --season was given; otherwise analyze
-        # everything in the file (argparse's choices=SEASONS already
-        # rejects an invalid --season value before we get here).
-        season = getattr(self.args, "season", None)
+        # filter on season, if given; otherwise analyze everything
+        # (argparse's choices=SEASONS already rejects an invalid --season
+        # value before we get here in CSV mode).
         if season:
             self.season = season
-            data = filter(lambda row: self.season in row[7], data)
+            data = [row for row in data if self.season in row[7]]
         else:
             self.season = "alla"
 
-        # filter out external players, where player names start with "- <first name> <last name>"
-        #data = filter(lambda row: row[8][:2] != "- ", data)
-
-        # expand the filter, otherwise after a single walkthrough the iterator is exhausted
-        data = list(data)
-
         if not data:
-            available = sorted(detect_seasons(filename), key=SEASONS.index)
+            available = sorted(get_available_seasons(), key=SEASONS.index)
             raise NoMatchingSeasonError(
-                f"no rows found for season {self.season!r} in {filename}. "
+                f"no rows found for season {self.season!r}. "
                 f"Seasons present: {', '.join(available) if available else '(none detected)'}")
 
         # all matches must be within the same year (artificial limitation for pretty_print()
@@ -290,55 +306,94 @@ class SportadminGamesAnalyzer:
         NoMatchingSeasonError's neighbor below) rather than a silent
         fallback to the whole file - a chart quietly covering the wrong
         weeks is worse than the tool refusing to build one."""
+        with open(filename, newline='') as csvfile:
+            reader = csv.reader(csvfile, delimiter=',', quotechar='|', quoting=csv.QUOTE_MINIMAL)
+            rows = list(reader)
+        self._build_training_df(rows, season)
+
+
+    def load_training_from_db(self, conn, season=None):
+        """SQLite-backed equivalent of load_training(). Pulls the whole
+        table (not filtered by season/year at the SQL level) so the
+        existing SEASON_WEEKS_* Python-side filtering in
+        _build_training_df() is reused unchanged."""
+        rows = conn.execute(
+            "SELECT date, activity_id, activity_name, player_name, state, "
+            "location, excused, comment FROM training ORDER BY date").fetchall()
+        self._build_training_df(rows, season)
+
+
+    def _build_training_df(self, rows, season):
         weekday_set = getattr(self.args, "weekday_set", None)
 
         season_ranges = None
         if season is not None:
-            season_ranges = getattr(self.args, "season_week_ranges", {}).get(season)
-            if not season_ranges:
+            all_ranges = getattr(self.args, "season_week_ranges", {}).get(season)
+            if not all_ranges:
                 raise SystemExit(
                     f"WARNING: no SEASON_WEEKS_{season.upper()} configured in "
                     f".settings; refusing to build a {season!r} training-"
                     f"attendance trend without a defined week range - add "
                     f"SEASON_WEEKS_{season.upper()} to .settings and retry")
+            # SEASON_WEEKS_* may list one range per year the season has been
+            # configured for (e.g. a 2025 AND a 2026 vår range) - a single
+            # report is for one specific self.year, so only that year's
+            # range applies. Without this, a shared multi-year training
+            # table (unlike the old one-file-per-year CSVs, which were
+            # never at risk of this) would leak another year's weeks into
+            # this report just because they share a season name.
+            #
+            # A range is "this year's" if it STARTS in self.year, matching
+            # the filename convention every season is already labeled by
+            # (sportadmin_vinter_2025.csv is the winter season starting in
+            # 2025, spanning into 2026 - not "any range touching 2025",
+            # which would also wrongly pull in the tail end of a vinter
+            # range that STARTED the year before).
+            year = self.year
+            season_ranges = [(s, e) for s, e in all_ranges if s[0] == year]
+            if not season_ranges:
+                configured = ", ".join(f"{s[0]}w{s[1]}-{e[0]}w{e[1]}" for s, e in all_ranges)
+                raise SystemExit(
+                    f"WARNING: SEASON_WEEKS_{season.upper()} ({configured}) has no "
+                    f"range covering {year} - add one covering {year} to .settings "
+                    f"and retry")
 
-        rows = []
+        built = []
         pre_season_count = 0
-        with open(filename, newline='') as csvfile:
-            reader = csv.reader(csvfile, delimiter=',', quotechar='|', quoting=csv.QUOTE_MINIMAL)
-            for row in reader:
-                if len(row) == 7:
-                    date_str, activity_id, activity_name, name, state, location, comment = row
-                    excused = ""
-                else:
-                    if len(row) < 8:
-                        row = row + [""] * (8 - len(row))
-                    date_str, activity_id, activity_name, name, state, location, excused, comment = row[:8]
-                date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
-                iso_year, iso_week, iso_weekday = date.isocalendar()
-                weekday = iso_weekday - 1  # 0=Monday, matching WEEKDAY_MAP
-                if weekday_set is not None and weekday not in weekday_set:
-                    continue
-                pre_season_count += 1
-                if season_ranges is not None and not any(
-                        start <= (iso_year, iso_week) <= end
-                        for start, end in season_ranges):
-                    continue
-                rows.append([date, date_str, iso_year, iso_week, weekday,
-                            activity_id, activity_name, name, state, location,
-                            excused, comment])
+        for row in rows:
+            row = list(row)
+            if len(row) == 7:
+                date_str, activity_id, activity_name, name, state, location, comment = row
+                excused = ""
+            else:
+                if len(row) < 8:
+                    row = row + [""] * (8 - len(row))
+                date_str, activity_id, activity_name, name, state, location, excused, comment = row[:8]
+            date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+            iso_year, iso_week, iso_weekday = date.isocalendar()
+            weekday = iso_weekday - 1  # 0=Monday, matching WEEKDAY_MAP
+            if weekday_set is not None and weekday not in weekday_set:
+                continue
+            pre_season_count += 1
+            if season_ranges is not None and not any(
+                    start <= (iso_year, iso_week) <= end
+                    for start, end in season_ranges):
+                continue
+            built.append([date, date_str, iso_year, iso_week, weekday,
+                          activity_id, activity_name, name, state, location,
+                          excused, comment])
 
-        if season_ranges is not None and pre_season_count > 0 and not rows:
+        if season_ranges is not None and pre_season_count > 0 and not built:
             configured = ", ".join(f"{s[0]}w{s[1]}-{e[0]}w{e[1]}" for s, e in season_ranges)
             raise SystemExit(
                 f"WARNING: SEASON_WEEKS_{season.upper()} ({configured}) matched "
-                f"none of the {pre_season_count} training session(s) in {filename!r} "
+                f"none of the {pre_season_count} training session(s) "
                 f"- likely the wrong year(s); check .settings")
 
         columns = ["date", "date_str", "iso_year", "iso_week", "weekday",
                    "activity_id", "activity_name", "player name", "state",
                    "location", "excused", "comment"]
-        self.training_df = pd.DataFrame(rows, columns=columns)
+        self.training_df = pd.DataFrame(built, columns=columns)
 
         # Soft sanity check, not a hard failure — catches an accidentally
         # mismatched sibling file (e.g. a stale training CSV left behind
@@ -359,18 +414,41 @@ class SportadminGamesAnalyzer:
         happens by date in _weekly_attendance_rates() - the two sources use
         disjoint activity-id namespaces (confirmed against the live site),
         so activity_id here is kept only for traceability, never joined on."""
-        rows = []
         with open(filename, newline='') as csvfile:
             reader = csv.reader(csvfile, delimiter=',', quotechar='|', quoting=csv.QUOTE_MINIMAL)
-            for row in reader:
-                if len(row) < 4:
-                    continue
-                date_str, activity_id, name, state = row[:4]
-                date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
-                rows.append([date, activity_id, name, state == "present"])
+            rows = [row for row in reader if len(row) >= 4]
+        self._build_narvaro_df(rows)
+
+
+    def load_narvaro_from_db(self, conn):
+        """SQLite-backed equivalent of load_narvaro(). Scoped to
+        self.training_df's date range (when set) so a report only pulls
+        Närvaro rows that could possibly match one of its own sessions -
+        mirrors CSV mode's per-year narvaro file (unlike training/matches,
+        narvaro has no season/year column of its own to filter on
+        directly - see sportadmin_db.py), and avoids spurious "unresolved
+        name" warnings in _resolve_narvaro_names() for players who only
+        ever appear in a different year's data."""
+        where, params = "", ()
+        if self.training_df is not None and len(self.training_df):
+            where = "WHERE date BETWEEN ? AND ?"
+            params = (self.training_df["date"].min().strftime("%Y-%m-%d"),
+                      self.training_df["date"].max().strftime("%Y-%m-%d"))
+        rows = conn.execute(
+            f"SELECT date, activity_id, player_name, state FROM narvaro {where} "
+            "ORDER BY date", params).fetchall()
+        self._build_narvaro_df(rows)
+
+
+    def _build_narvaro_df(self, rows):
+        built = []
+        for row in rows:
+            date_str, activity_id, name, state = row[:4]
+            date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+            built.append([date, activity_id, name, state == "present"])
 
         columns = ["date", "activity_id", "player name", "present"]
-        self.narvaro_df = pd.DataFrame(rows, columns=columns)
+        self.narvaro_df = pd.DataFrame(built, columns=columns)
         self._resolve_narvaro_names()
 
 
@@ -1003,7 +1081,10 @@ if __name__ == "__main__":
     # Add arguments
     parser.add_argument('input', type=str,
                          help="The raw scraped CSV to analyze, or a directory - "
-                              "every *.csv file directly inside it is then analyzed in turn")
+                              "every *.csv file directly inside it is then analyzed "
+                              "in turn - or a .db path (as written by the "
+                              "database-backed sportadmin_scraper.py, or by "
+                              "migrate_to_sqlite.py) to analyze from SQLite instead")
     parser.add_argument('-o', '--obfuscate', action="store_true", help="Obfuscate the player names in the output graphs")
     parser.add_argument('--home-locations', nargs='+', metavar="PATTERN", default=None,
                          help="Regex pattern(s) matched against a match's location; any match "
@@ -1015,10 +1096,17 @@ if __name__ == "__main__":
                               "default: ANALYZER_OUT_DIR from .settings, or the "
                               "current directory if unset")
     parser.add_argument('--season', choices=SEASONS, default=None,
-                         help="Only analyze this season. Without it, all "
-                              "data in the file is analyzed together.")
+                         help="CSV input: only analyze this season out of the file. "
+                              ".db input: together with --year, select a single "
+                              "season/year to analyze instead of every one found "
+                              "in the database (the default with neither given).")
+    parser.add_argument('--year', type=int, default=None,
+                         help=".db input only: paired with --season (see above); "
+                              "giving one without the other is an error.")
     parser.add_argument('--list', action="store_true",
-                         help="List the seasons present in the input CSV and exit")
+                         help="List the seasons present in the input (CSV: in that "
+                              "file; .db: \"season year\" pairs across the whole "
+                              "database) and exit")
     parser.add_argument('--weekdays', metavar="LIST", default=None,
                          help="Comma-separated Swedish weekday abbreviations "
                               "(mån,tis,ons,tor,fre,lör,sön; case-insensitive, "
@@ -1036,17 +1124,33 @@ if __name__ == "__main__":
     except ValueError as e:
         parser.error(str(e))
 
-    input_files = resolve_input_files(args.input)
-    if not input_files:
-        raise SystemExit(f"No .csv files found in {args.input!r}")
+    db_mode = args.input.endswith(".db")
+    if not db_mode and args.year is not None:
+        parser.error("--year only applies to a .db input")
+    if db_mode and (args.season is None) != (args.year is None):
+        parser.error("--season and --year must be given together (.db input)")
+
+    if db_mode:
+        conn = sportadmin_db.connect(args.input)
+    else:
+        input_files = resolve_input_files(args.input)
+        if not input_files:
+            raise SystemExit(f"No .csv files found in {args.input!r}")
 
     if args.list:
         order = {s: i for i, s in enumerate(SEASONS)}
-        seasons = set()
-        for f in input_files:
-            seasons |= detect_seasons(f)
-        for season in sorted(seasons, key=lambda s: order[s]):
-            print(season)
+        if db_mode:
+            pairs = conn.execute(
+                "SELECT DISTINCT season, year FROM matches "
+                "WHERE season IS NOT NULL ORDER BY year, season").fetchall()
+            for season, year in sorted(pairs, key=lambda p: (p[1], order[p[0]])):
+                print(f"{season} {year}")
+        else:
+            seasons = set()
+            for f in input_files:
+                seasons |= detect_seasons(f)
+            for season in sorted(seasons, key=lambda s: order[s]):
+                print(season)
         raise SystemExit(0)
 
     settings = load_settings()
@@ -1068,38 +1172,74 @@ if __name__ == "__main__":
         if parsed is not None:
             args.season_week_ranges[season] = parsed
 
-    batch = len(input_files) > 1
-    analyzed = 0
-    for csv_path in input_files:
-        if batch:
-            print(f"\n### {csv_path} ###")
-        file_args = argparse.Namespace(**vars(args))
-        file_args.input = csv_path
-        sp = SportadminGamesAnalyzer(file_args)
-        try:
-            sp.load(csv_path)
-        except NoMatchingSeasonError as e:
-            # A directory scan expects some files not to have the requested
-            # season - skip those and keep going; a single explicit file
-            # with no matching rows is a real usage error, so still fail.
+    if db_mode:
+        if args.season is not None:
+            units = [(args.season, args.year)]
+        else:
+            order = {s: i for i, s in enumerate(SEASONS)}
+            units = sorted(
+                conn.execute("SELECT DISTINCT season, year FROM matches "
+                             "WHERE season IS NOT NULL").fetchall(),
+                key=lambda p: (p[1], order[p[0]]))
+        batch = len(units) > 1
+        analyzed = 0
+        for season, year in units:
             if batch:
-                print(f"WARNING: {e}; skipping")
-                continue
-            raise SystemExit(f"ERROR: {e}")
+                print(f"\n### {season} {year} ###")
+            file_args = argparse.Namespace(**vars(args))
+            file_args.input = f"sportadmin_{season}_{year}.db"
+            sp = SportadminGamesAnalyzer(file_args)
+            try:
+                sp.load_from_db(conn, season, year)
+            except NoMatchingSeasonError as e:
+                if batch:
+                    print(f"WARNING: {e}; skipping")
+                    continue
+                raise SystemExit(f"ERROR: {e}")
 
-        training_path = training_sibling_path(csv_path)
-        if os.path.exists(training_path):
-            file_seasons = detect_seasons(csv_path)
-            season = file_seasons.pop() if len(file_seasons) == 1 else None
-            sp.load_training(training_path, season=season)
+            sp.load_training_from_db(conn, season=season)
+            if sp.training_df is not None:
+                sp.load_narvaro_from_db(conn)
 
-        narvaro_path = narvaro_sibling_path(csv_path)
-        if sp.training_df is not None and os.path.exists(narvaro_path):
-            sp.load_narvaro(narvaro_path)
+            sp._apply_obfuscation()
+            sp.analyze()
+            analyzed += 1
 
-        sp._apply_obfuscation()
-        sp.analyze()
-        analyzed += 1
+        if batch and analyzed == 0:
+            raise SystemExit(f"ERROR: no (season, year) in {args.input!r} matched")
+    else:
+        batch = len(input_files) > 1
+        analyzed = 0
+        for csv_path in input_files:
+            if batch:
+                print(f"\n### {csv_path} ###")
+            file_args = argparse.Namespace(**vars(args))
+            file_args.input = csv_path
+            sp = SportadminGamesAnalyzer(file_args)
+            try:
+                sp.load(csv_path)
+            except NoMatchingSeasonError as e:
+                # A directory scan expects some files not to have the requested
+                # season - skip those and keep going; a single explicit file
+                # with no matching rows is a real usage error, so still fail.
+                if batch:
+                    print(f"WARNING: {e}; skipping")
+                    continue
+                raise SystemExit(f"ERROR: {e}")
 
-    if batch and analyzed == 0:
-        raise SystemExit(f"ERROR: no files in {args.input!r} matched season {args.season!r}")
+            training_path = training_sibling_path(csv_path)
+            if os.path.exists(training_path):
+                file_seasons = detect_seasons(csv_path)
+                season = file_seasons.pop() if len(file_seasons) == 1 else None
+                sp.load_training(training_path, season=season)
+
+            narvaro_path = narvaro_sibling_path(csv_path)
+            if sp.training_df is not None and os.path.exists(narvaro_path):
+                sp.load_narvaro(narvaro_path)
+
+            sp._apply_obfuscation()
+            sp.analyze()
+            analyzed += 1
+
+        if batch and analyzed == 0:
+            raise SystemExit(f"ERROR: no files in {args.input!r} matched season {args.season!r}")

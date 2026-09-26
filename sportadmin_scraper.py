@@ -18,6 +18,7 @@ import os
 from credentials import load_credentials
 from settings import load_settings
 import sa_checks
+import sportadmin_db
 
 DEFAULT_TIMEOUT = 10_000
 
@@ -1761,14 +1762,6 @@ class SportadminGamesScraper:
         self.browser.close()
 
 
-def _write_csv(path, rows):
-    with open(path, "w", newline="") as f:
-        w = csv.writer(f, delimiter=",", quotechar="|", quoting=csv.QUOTE_MINIMAL)
-        for r in rows:
-            w.writerow(r)
-    log.info("wrote %d rows -> %s", len(rows), path)
-
-
 def _write_jsonl(path, records):
     with open(path, "w", encoding="utf-8") as f:
         for rec in records:
@@ -1778,7 +1771,7 @@ def _write_jsonl(path, records):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(
-        description="Scrape SportAdmin match attendance into a CSV.")
+        description="Scrape SportAdmin match attendance into a SQLite database.")
 
     # Credentials are read only from the untracked .credentials file — never
     # from the command line or environment.
@@ -1792,16 +1785,14 @@ if __name__ == "__main__":
     ap.add_argument("--year", default=None,
                     help="Year to select in the Period dropdown (default: current year)")
     ap.add_argument("--series-pattern", default=None,
-                    help="Regex matched against series link names (e.g. vår). "
-                         "In --trainings mode this isn't used for navigation "
-                         "(Kallelser has no series concept) but still feeds "
-                         "the output filename scope, e.g. --series-pattern vår "
-                         "-> ..._vår_2026_training.csv")
+                    help="Regex matched against series link names (e.g. vår) "
+                         "to select which series to navigate into. Not used "
+                         "in --trainings mode (Kallelser has no series concept).")
     ap.add_argument("--trainings", action="store_true",
                     help="Scrape training sessions from the 'Kallelser' tab "
-                         "instead of matches from 'Matcher'. Writes a "
-                         "..._training.csv file. --activity-type/"
-                         "--activity-name apply only in this mode.")
+                         "instead of matches from 'Matcher', writing to the "
+                         "training table. --activity-type/--activity-name "
+                         "apply only in this mode.")
     ap.add_argument("--activity-type", default="Träning",
                     help="Activity type to select on the Kallelser page "
                          "(--trainings mode only; default: Träning)")
@@ -1813,17 +1804,20 @@ if __name__ == "__main__":
                          "warning, verifying the two are actually 1:1 "
                          "rather than assuming it")
     ap.add_argument("--runs", type=int, default=1,
-                    help="Scrape N times in one session; writes PREFIX.run{k}.csv "
-                         "per run and a majority-merged PREFIX.csv")
+                    help="Scrape N times in one session and write a "
+                         "majority-vote merge of the N attempts to the database "
+                         "(guards against transient per-run site flakiness)")
     ap.add_argument("--repeat", type=int, default=None,
                     help="Deprecated alias for --runs")
-    ap.add_argument("--output", default=None,
-                    help="Output path prefix (default: SCRAPER_OUTPUT from "
-                         ".settings, or ./sportadmin if unset; --series-pattern "
-                         "and --year (defaulted if not given) plus --start-date/"
-                         "--end-date (only if given) are appended to it)")
+    ap.add_argument("--db-path", default=None,
+                    help="SQLite database to write to (default: SCRAPER_DB from "
+                         ".settings, or output_scraper/sportadmin.db if unset)")
     ap.add_argument("--verify", action="store_true",
-                    help="Run per-match consistency checks; write PREFIX_verify.jsonl")
+                    help="Run per-match consistency checks; write PREFIX_verify.jsonl "
+                         "(PREFIX: SCRAPER_OUTPUT from .settings, or ./sportadmin if "
+                         "unset, with --series-pattern/--year/--start-date/--end-date "
+                         "appended - this is the one remaining file-based output, "
+                         "a QA artifact for the scrape itself, not scraped data)")
     ap.add_argument("--max-matches", type=int, default=0,
                     help="Stop after N matches (tuning aid; 0 = all)")
     ap.add_argument("--debug", action="store_true", help="Verbose logging")
@@ -1849,28 +1843,29 @@ if __name__ == "__main__":
     # is applied (see SportadminGamesScraper.collect()) - rather than
     # silently defaulting to a wide range.
 
-    # The resolved scope values narrow the filename, so e.g. two runs a
-    # year apart never silently collide on the same prefix. Unset dates
-    # are simply omitted.
-    scope_parts = [re.sub(r"[^0-9A-Za-zÅÄÖåäö]+", "-", v).strip("-")
-                   for v in (args.series_pattern, args.year, args.start_date, args.end_date)
-                   if v]
+    db_path = args.db_path or load_settings().get("SCRAPER_DB", "").strip() \
+        or os.path.join("output_scraper", "sportadmin.db")
+    db_dir = os.path.dirname(db_path)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
 
-    if args.output is not None:
-        prefix = args.output
-    else:
+    if args.verify:
+        # The one remaining file-based output - a QA artifact for the scrape
+        # process itself, not scraped data, so it keeps the old prefix scheme.
+        scope_parts = [re.sub(r"[^0-9A-Za-zÅÄÖåäö]+", "-", v).strip("-")
+                       for v in (args.series_pattern, args.year, args.start_date, args.end_date)
+                       if v]
         base = load_settings().get("SCRAPER_OUTPUT", "").strip() or "sportadmin"
-        prefix = "_".join([base] + scope_parts)
-    narvaro_prefix = prefix  # sibling to _training, not chained after it
-    if args.trainings:
-        prefix += "_training"
-    out_dir = os.path.dirname(prefix)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+        verify_prefix = "_".join([base] + scope_parts)
+        verify_dir = os.path.dirname(verify_prefix)
+        if verify_dir:
+            os.makedirs(verify_dir, exist_ok=True)
 
     start_date = datetime.fromisoformat(args.start_date) if args.start_date else None
     end_date = datetime.fromisoformat(args.end_date) if args.end_date else None
     email, password = load_credentials(args.credentials)
+
+    conn = sportadmin_db.connect(db_path)
 
     exit_code = 0
     with sync_playwright() as playwright:
@@ -1890,14 +1885,16 @@ if __name__ == "__main__":
                                       args.series_pattern, args.year, run_idx=k,
                                       max_matches=args.max_matches)
                 all_runs.append(rows)
-                _write_csv(f"{prefix}.run{k}.csv" if runs > 1 else f"{prefix}.csv", rows)
 
                 if args.trainings and k == 1:
                     # Actual attendance, not subject to the live-tab-race
                     # flakiness --runs exists for - scraped once regardless
                     # of --runs N.
                     narvaro_rows = sp.collect_narvaro(args.year, args.activity_name)
-                    _write_csv(f"{narvaro_prefix}_narvaro.csv", narvaro_rows)
+                    n = sportadmin_db.upsert_narvaro(conn, narvaro_rows)
+                    conn.commit()
+                    log.info("wrote %d/%d narvaro rows -> %s (rest already present)",
+                              n, len(narvaro_rows), db_path)
         except PlaywrightTimeoutError as e:
             log.error("PlaywrightTimeoutError: %s", e)
             traceback.print_exc()
@@ -1910,16 +1907,29 @@ if __name__ == "__main__":
                 merged, nondet = sa_checks.row_majority_training(all_runs)
             else:
                 merged, nondet = sa_checks.row_majority(all_runs)
-            _write_csv(f"{prefix}.csv", merged)
             if nondet:
                 exit_code = exit_code or 2
                 log.warning("%d non-deterministic (id,player) keys across %d runs",
                             len(nondet), runs)
                 for nd in nondet[:20]:
                     log.warning("  nondeterministic: %s", nd)
+        elif all_runs:
+            merged = all_runs[0]
+        else:
+            merged = []
+
+        if merged:
+            if args.trainings:
+                n = sportadmin_db.upsert_training(conn, merged)
+            else:
+                n = sportadmin_db.upsert_matches(conn, merged)
+            conn.commit()
+            log.info("wrote %d rows -> %s", n, db_path)
+
+        conn.close()
 
         if args.verify:
-            _write_jsonl(f"{prefix}_verify.jsonl", sp.verify_records)
+            _write_jsonl(f"{verify_prefix}_verify.jsonl", sp.verify_records)
             bad = [r for r in sp.verify_records if r.get("result") not in ("pass", None)]
             if bad:
                 exit_code = exit_code or 2
