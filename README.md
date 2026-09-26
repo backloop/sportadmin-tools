@@ -40,6 +40,26 @@ is missing.
     # if unset.
     ANALYZER_OUT_DIR=output_analyzer
 
+    # sportadmin_analyzer.py: which calendar weeks belong to each training
+    # season, since (unlike matches) training/Närvaro data has no season
+    # marker of its own — it's scraped as one continuous stream per
+    # calendar year. Comma-separated YYWW-YYWW ranges (2-digit year +
+    # 2-digit ISO week at both ends), so a range can cross a year boundary
+    # cleanly, e.g. a vinter season running from November into February.
+    # Multiple ranges per season are allowed, for years whose break weeks
+    # fall differently. Weeks in the gap between one season's end and the
+    # next one's start (the actual school break) are intentionally
+    # excluded from every season's chart.
+    #
+    # There is deliberately no default: analyzing a training file whose
+    # season isn't configured here (or whose configured range doesn't
+    # cover the year it's actually in) is a fatal error, not a silent
+    # fallback to the unscoped full year — see "Training attendance
+    # trend" below.
+    SEASON_WEEKS_VÅR=2512-2525,2612-2625
+    SEASON_WEEKS_HÖST=2532-2544,2632-2644
+    SEASON_WEEKS_VINTER=2445-2508,2545-2608
+
 Each key can also be set for a single run via a matching CLI flag
 (`--home-locations`, scraper's `--output`, analyzer's `--out-dir`), which
 takes precedence over `.settings`. The scraper writes filenames that vary
@@ -211,7 +231,24 @@ If `INPUT`'s directory also has a sibling `..._training.csv` (as written by
 `sportadmin_vår_2025_training.csv`), it's picked up automatically — no flag
 needed — and adds one more console report plus a chart panel in the HTML
 page: a glidande (sliding) 4-week average of each player's training
-attendance, one point per calendar week. If a sibling `..._narvaro.csv`
+attendance, one point per calendar week.
+
+Unlike matches, a training/Närvaro file has no season marker of its own —
+it's scraped as one continuous stream for a whole calendar year, so the
+same file is what every season's `INPUT` finds as its sibling. Which
+season `INPUT` belongs to is detected the same way `--list` does (from the
+season word appearing in its own match rows), and that season's
+`SEASON_WEEKS_*` range from `.settings` (see "Settings" above) is used to
+keep only training sessions in those calendar weeks — so vår/höst/vinter
+each get their own scoped slice of the file rather than all three showing
+the identical full year. A season with no configured range, or one whose
+configured range doesn't cover any session actually in the file (e.g. the
+wrong year), is a fatal error: the tool refuses to build a training-
+attendance trend that would otherwise silently include the wrong weeks.
+`INPUT` files with no detectable season (rare — a hand-supplied `--output`)
+skip this filter entirely and use the whole file, as before.
+
+If a sibling `..._narvaro.csv`
 (actual coach-confirmed attendance, see above) is *also* present, up to
 three curves are shown instead of one:
 

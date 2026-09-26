@@ -73,6 +73,35 @@ def parse_weekdays(spec):
     return days
 
 
+SEASON_WEEK_RANGE_RE = re.compile(r"^(\d{2})(\d{2})-(\d{2})(\d{2})$")
+
+
+def parse_season_weeks(spec):
+    """None/'' -> None (no range configured). '2612-2625' -> a single
+    ((2026,12),(2026,25)) range. '2612-2625,2712-2726' -> that plus a
+    second range, for years whose break weeks fall differently. Each
+    token is YYWW-YYWW (2-digit year + 2-digit ISO week at both ends, so
+    a range can cross a year boundary, e.g. '2545-2608' for a winter
+    season running November into February). Raises ValueError naming the
+    bad token for a malformed range or one whose start is after its end."""
+    if not spec:
+        return None
+    ranges = []
+    for token in spec.split(","):
+        token = token.strip()
+        m = SEASON_WEEK_RANGE_RE.match(token)
+        if not m:
+            raise ValueError(f"unrecognized season week range {token!r} "
+                              f"(expected YYWW-YYWW, e.g. 2612-2625)")
+        start_year, start_week, end_year, end_week = (int(g) for g in m.groups())
+        start = (2000 + start_year, start_week)
+        end = (2000 + end_year, end_week)
+        if start > end:
+            raise ValueError(f"season week range {token!r} starts after it ends")
+        ranges.append((start, end))
+    return ranges
+
+
 def detect_seasons(filename):
     """Return the set of season names (see SEASONS) whose marker appears in
     any row's raw series-name field of the given scraped CSV."""
@@ -241,7 +270,7 @@ class SportadminGamesAnalyzer:
         #print(df.describe())
 
 
-    def load_training(self, filename):
+    def load_training(self, filename, season=None):
         """Parse a training-session CSV (8 fields: date, activity_id,
         activity_name, player_name, state, location, excused, comment -
         written by sportadmin_scraper.py --trainings) into self.training_df.
@@ -252,10 +281,29 @@ class SportadminGamesAnalyzer:
 
         --weekdays is applied here and only here: it narrows which training
         sessions count toward the sliding-average attendance report,
-        without touching the match-based reports in self.df."""
+        without touching the match-based reports in self.df.
+
+        season, when given (the single season the sibling match CSV
+        belongs to, per detect_seasons()), scopes the same report to that
+        season's SEASON_WEEKS_* .settings range. A recognized season with
+        no configured range is a fatal misconfiguration (see
+        NoMatchingSeasonError's neighbor below) rather than a silent
+        fallback to the whole file - a chart quietly covering the wrong
+        weeks is worse than the tool refusing to build one."""
         weekday_set = getattr(self.args, "weekday_set", None)
 
+        season_ranges = None
+        if season is not None:
+            season_ranges = getattr(self.args, "season_week_ranges", {}).get(season)
+            if not season_ranges:
+                raise SystemExit(
+                    f"WARNING: no SEASON_WEEKS_{season.upper()} configured in "
+                    f".settings; refusing to build a {season!r} training-"
+                    f"attendance trend without a defined week range - add "
+                    f"SEASON_WEEKS_{season.upper()} to .settings and retry")
+
         rows = []
+        pre_season_count = 0
         with open(filename, newline='') as csvfile:
             reader = csv.reader(csvfile, delimiter=',', quotechar='|', quoting=csv.QUOTE_MINIMAL)
             for row in reader:
@@ -271,9 +319,21 @@ class SportadminGamesAnalyzer:
                 weekday = iso_weekday - 1  # 0=Monday, matching WEEKDAY_MAP
                 if weekday_set is not None and weekday not in weekday_set:
                     continue
+                pre_season_count += 1
+                if season_ranges is not None and not any(
+                        start <= (iso_year, iso_week) <= end
+                        for start, end in season_ranges):
+                    continue
                 rows.append([date, date_str, iso_year, iso_week, weekday,
                             activity_id, activity_name, name, state, location,
                             excused, comment])
+
+        if season_ranges is not None and pre_season_count > 0 and not rows:
+            configured = ", ".join(f"{s[0]}w{s[1]}-{e[0]}w{e[1]}" for s, e in season_ranges)
+            raise SystemExit(
+                f"WARNING: SEASON_WEEKS_{season.upper()} ({configured}) matched "
+                f"none of the {pre_season_count} training session(s) in {filename!r} "
+                f"- likely the wrong year(s); check .settings")
 
         columns = ["date", "date_str", "iso_year", "iso_week", "weekday",
                    "activity_id", "activity_name", "player name", "state",
@@ -989,12 +1049,24 @@ if __name__ == "__main__":
             print(season)
         raise SystemExit(0)
 
+    settings = load_settings()
+
     if args.home_locations is None:
-        raw = load_settings().get("HOME_LOCATIONS", "")
+        raw = settings.get("HOME_LOCATIONS", "")
         args.home_locations = [p.strip() for p in raw.split(",") if p.strip()]
 
     if args.out_dir is None:
-        args.out_dir = load_settings().get("ANALYZER_OUT_DIR", "").strip()
+        args.out_dir = settings.get("ANALYZER_OUT_DIR", "").strip()
+
+    args.season_week_ranges = {}
+    for season in SEASONS:
+        key = f"SEASON_WEEKS_{season.upper()}"
+        try:
+            parsed = parse_season_weeks(settings.get(key, ""))
+        except ValueError as e:
+            parser.error(str(e))
+        if parsed is not None:
+            args.season_week_ranges[season] = parsed
 
     batch = len(input_files) > 1
     analyzed = 0
@@ -1017,7 +1089,9 @@ if __name__ == "__main__":
 
         training_path = training_sibling_path(csv_path)
         if os.path.exists(training_path):
-            sp.load_training(training_path)
+            file_seasons = detect_seasons(csv_path)
+            season = file_seasons.pop() if len(file_seasons) == 1 else None
+            sp.load_training(training_path, season=season)
 
         narvaro_path = narvaro_sibling_path(csv_path)
         if sp.training_df is not None and os.path.exists(narvaro_path):
