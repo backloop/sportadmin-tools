@@ -17,9 +17,19 @@ comments and judging them directly), not by a separate API call:
     pipenv run python3 classify_absences.py apply training.csv classifications.json
 
 Only "Kommer ej" rows with a non-empty comment and a blank "excused" are
-ever touched; already-classified rows are left alone, so export+apply is
-safe to re-run after scraping new sessions - it'll only ever surface what's
-new.
+ever touched by export/apply; already-classified rows are left alone, so
+export+apply is safe to re-run after scraping new sessions - it'll only
+ever surface what's new.
+
+A "Kommer ej" row with NO comment at all - no reason given - needs no
+judgment call, so it's handled separately, deterministically, by:
+
+    pipenv run python3 classify_absences.py no-reason training.csv
+    # (or: no-reason sportadmin.db)
+
+which marks every such row "not" (a "Kommer ej" with nothing said in its
+defense is treated as not excused). Only touches rows with a blank
+comment AND a blank "excused", so it's likewise safe to re-run.
 
 Manual alternative (CSV mode only): "excused" is a plain CSV field - just
 open the file in a spreadsheet and type "ok"/"not" directly; neither step
@@ -153,11 +163,43 @@ def _cmd_apply_db(db_path, classifications_json):
               f"not found in {db_path}: {missing}")
 
 
+def cmd_no_reason(training_path):
+    if training_path.endswith(".db"):
+        _cmd_no_reason_db(training_path)
+    else:
+        _cmd_no_reason_csv(training_path)
+
+
+def _cmd_no_reason_csv(training_csv):
+    rows = load_rows(training_csv)
+    n = 0
+    for row in rows:
+        if len(row) > 7 and row[4] == "Kommer ej" and row[6] == "" and not row[7].strip():
+            row[6] = "not"
+            n += 1
+    if n:
+        write_rows(training_csv, rows)
+    print(f"Marked {n} reason-less 'Kommer ej' row(s) 'not' -> {training_csv}")
+
+
+def _cmd_no_reason_db(db_path):
+    conn = sportadmin_db.connect(db_path)
+    cur = conn.execute(
+        "UPDATE training SET excused='not' WHERE state='Kommer ej' AND excused='' "
+        "AND (comment IS NULL OR TRIM(comment)='')")
+    conn.commit()
+    print(f"Marked {cur.rowcount} reason-less 'Kommer ej' row(s) 'not' -> {db_path}")
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "no-reason":
+        cmd_no_reason(sys.argv[2])
+        return
     if len(sys.argv) != 4 or sys.argv[1] not in ("export", "apply"):
         sys.exit("usage:\n"
-                 "  classify_absences.py export TRAINING_CSV_OR_DB COMMENTS_JSON\n"
-                 "  classify_absences.py apply  TRAINING_CSV_OR_DB CLASSIFICATIONS_JSON")
+                 "  classify_absences.py export    TRAINING_CSV_OR_DB COMMENTS_JSON\n"
+                 "  classify_absences.py apply     TRAINING_CSV_OR_DB CLASSIFICATIONS_JSON\n"
+                 "  classify_absences.py no-reason TRAINING_CSV_OR_DB")
     cmd, training_path, json_path = sys.argv[1:4]
     (cmd_export if cmd == "export" else cmd_apply)(training_path, json_path)
 
