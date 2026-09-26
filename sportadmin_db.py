@@ -130,23 +130,26 @@ def upsert_training(conn, rows):
     """rows: 8-field [date, activity_id, activity_name, player_name, state,
     location, excused, comment] (a bare 7-field row with no `excused` is
     also accepted, matching sportadmin_scraper.py's own output shape -
-    `excused` defaults to "" and is never what a scraper-written row
-    contributes anyway). `excused` is deliberately excluded from the
+    `excused` then defaults to ""). `excused` IS bound on first insert
+    (so migrate_to_sqlite.py's import of an already-classified legacy CSV
+    isn't silently discarded), but deliberately excluded from the
     ON CONFLICT UPDATE - a re-scrape must never blank out a classification
-    a prior classify_absences.py pass wrote."""
+    a prior classify_absences.py pass wrote, even though a freshly
+    scraped row's own `excused` is always "" anyway."""
     n = 0
     for row in rows:
         if len(row) == 7:
             date_str, activity_id, activity_name, player_name, state, location, comment = row
+            excused = ""
         else:
-            date_str, activity_id, activity_name, player_name, state, location, _excused, comment = row[:8]
+            date_str, activity_id, activity_name, player_name, state, location, excused, comment = row[:8]
         iso_year, iso_week, weekday = _isocalendar(date_str)
         conn.execute(
             """
             INSERT INTO training
                 (date, iso_year, iso_week, weekday, activity_id, activity_name,
                  player_name, state, location, excused, comment)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(activity_id, player_name) DO UPDATE SET
                 date=excluded.date,
                 iso_year=excluded.iso_year,
@@ -158,7 +161,7 @@ def upsert_training(conn, rows):
                 comment=excluded.comment
             """,
             (date_str, iso_year, iso_week, weekday, activity_id, activity_name,
-             player_name, state, location, comment))
+             player_name, state, location, excused, comment))
         n += 1
     return n
 
