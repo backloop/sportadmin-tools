@@ -417,6 +417,7 @@
   .dist-legend .swatch-home { background: var(--home-color); }
   .dist-legend .swatch-away { background: var(--focus); }
   .dist-legend .swatch-narvaro { background: var(--group-2); }
+  #trainingTrendLegend { flex-direction: column; align-items: flex-start; gap: 6px; }
 
   .copair-list { display: flex; flex-direction: column; gap: 2px; }
   .copair-row {
@@ -523,9 +524,9 @@
     <h2>Träningsnärvaro</h2>
     <p class="lede" id="trainingTrendLede"></p>
     <div class="dist-legend" id="trainingTrendLegend">
-      <span><span class="swatch swatch-away"></span>Kommer</span>
-      <span id="trainingTrendLegendNarvaro" hidden><span class="swatch swatch-narvaro"></span>Närvaro</span>
-      <span id="trainingTrendLegendAdjusted" hidden><span class="swatch swatch-home"></span>Närvaro + kommer-ej med godkänd anledning</span>
+      <span id="trainingTrendLegendNarvaro" hidden><span class="swatch swatch-narvaro"></span>Registrerad närvaro</span>
+      <span id="trainingTrendLegendAdjusted" hidden><span class="swatch swatch-home"></span>Rapporterad närvaro + anmäld "Kommer ej" med godkänd anledning</span>
+      <span><span class="swatch swatch-away"></span>Anmäld Kommer</span>
     </div>
     <div class="dist-table-wrap">
       <table class="dist-table" id="trainingTrendTable">
