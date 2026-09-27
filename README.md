@@ -191,7 +191,7 @@ marks every such row `not` (a `Kommer ej` with nothing said in its
 defense is treated as not excused). Only touches rows still blank, so
 it's likewise safe to re-run.
 
-`excused == "ok"` rows are what the analyzer's "Rapporterad närvaro +
+`excused == "ok"` rows are what the analyzer's "Registrerad närvaro +
 anmäld Kommer ej" attendance curve credits as attendance on top of actual
 Närvaro presence — see below.
 
@@ -307,7 +307,7 @@ three curves are shown instead of one:
   denominator is unaffected by whether Närvaro data exists — a player
   absent from Kallelser for a whole window shows 0%, not blank (a window
   with zero sessions at all shows blank).
-* **Registrerad närvaro** (green) and **Rapporterad närvaro + anmäld
+* **Registrerad närvaro** (green) and **Registrerad närvaro + anmäld
   "Kommer ej" med godkänd anledning** (red) — only shown when Närvaro
   data was loaded, and only for training dates that
   appear in *both* sources (a training Kallelser knows about but the coach
