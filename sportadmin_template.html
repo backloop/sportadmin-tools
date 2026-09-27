@@ -713,13 +713,9 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
     const weekdayNote = trend.weekdays
       ? ` Endast ${trend.weekdays.join(', ')}-träningar är medräknade.`
       : '';
-    const denomNote = hasNarvaro
-      ? ' "Kommer" räknas mot samtliga träningar som faktiskt genomfördes under ' +
-        'fönstret; de övriga kurvorna räknas mot de av dem där närvaro faktiskt registrerats.'
-      : ' Andelen räknas mot samtliga träningar som faktiskt genomfördes under fönstret.';
     document.getElementById('trainingTrendLede').textContent =
       `Glidande ${trend.window_weeks}-veckors snitt av träningsnärvaro per spelare, ` +
-      `vecka för vecka.${denomNote}${weekdayNote}`;
+      `vecka för vecka.${weekdayNote}`;
 
     const svgNS = 'http://www.w3.org/2000/svg';
     const W = 180, H = 32, PAD = 3;
