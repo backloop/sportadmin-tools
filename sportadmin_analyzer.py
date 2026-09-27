@@ -21,6 +21,7 @@ from settings import load_settings
 import generate_index
 import sportadmin_db
 from sportadmin_db import SEASONS
+from tabs import load_tabs
 
 
 class NoMatchingSeasonError(Exception):
@@ -70,35 +71,6 @@ def parse_weekdays(spec):
                              f"(expected one of: {', '.join(WEEKDAY_MAP)})")
         days.add(WEEKDAY_MAP[key])
     return days
-
-
-SEASON_WEEK_RANGE_RE = re.compile(r"^(\d{2})(\d{2})-(\d{2})(\d{2})$")
-
-
-def parse_season_weeks(spec):
-    """None/'' -> None (no range configured). '2612-2625' -> a single
-    ((2026,12),(2026,25)) range. '2612-2625,2712-2726' -> that plus a
-    second range, for years whose break weeks fall differently. Each
-    token is YYWW-YYWW (2-digit year + 2-digit ISO week at both ends, so
-    a range can cross a year boundary, e.g. '2545-2608' for a winter
-    season running November into February). Raises ValueError naming the
-    bad token for a malformed range or one whose start is after its end."""
-    if not spec:
-        return None
-    ranges = []
-    for token in spec.split(","):
-        token = token.strip()
-        m = SEASON_WEEK_RANGE_RE.match(token)
-        if not m:
-            raise ValueError(f"unrecognized season week range {token!r} "
-                              f"(expected YYWW-YYWW, e.g. 2612-2625)")
-        start_year, start_week, end_year, end_week = (int(g) for g in m.groups())
-        start = (2000 + start_year, start_week)
-        end = (2000 + end_year, end_week)
-        if start > end:
-            raise ValueError(f"season week range {token!r} starts after it ends")
-        ranges.append((start, end))
-    return ranges
 
 
 def detect_seasons(filename):
@@ -301,11 +273,12 @@ class SportadminGamesAnalyzer:
 
         season, when given (the single season the sibling match CSV
         belongs to, per detect_seasons()), scopes the same report to that
-        season's SEASON_WEEKS_* .settings range. A recognized season with
-        no configured range is a fatal misconfiguration (see
-        NoMatchingSeasonError's neighbor below) rather than a silent
-        fallback to the whole file - a chart quietly covering the wrong
-        weeks is worse than the tool refusing to build one."""
+        (season, self.year) tab's "weeks" range from tabs.json. A
+        recognized season/year with no matching tab is a fatal
+        misconfiguration (see NoMatchingSeasonError's neighbor below)
+        rather than a silent fallback to the whole file - a chart quietly
+        covering the wrong weeks is worse than the tool refusing to build
+        one."""
         with open(filename, newline='') as csvfile:
             reader = csv.reader(csvfile, delimiter=',', quotechar='|', quoting=csv.QUOTE_MINIMAL)
             rows = list(reader)
@@ -315,7 +288,7 @@ class SportadminGamesAnalyzer:
     def load_training_from_db(self, conn, season=None):
         """SQLite-backed equivalent of load_training(). Pulls the whole
         table (not filtered by season/year at the SQL level) so the
-        existing SEASON_WEEKS_* Python-side filtering in
+        existing tabs.json-driven Python-side filtering in
         _build_training_df() is reused unchanged."""
         rows = conn.execute(
             "SELECT date, activity_id, activity_name, player_name, state, "
@@ -328,35 +301,14 @@ class SportadminGamesAnalyzer:
 
         season_ranges = None
         if season is not None:
-            all_ranges = getattr(self.args, "season_week_ranges", {}).get(season)
-            if not all_ranges:
-                raise SystemExit(
-                    f"WARNING: no SEASON_WEEKS_{season.upper()} configured in "
-                    f".settings; refusing to build a {season!r} training-"
-                    f"attendance trend without a defined week range - add "
-                    f"SEASON_WEEKS_{season.upper()} to .settings and retry")
-            # SEASON_WEEKS_* may list one range per year the season has been
-            # configured for (e.g. a 2025 AND a 2026 vår range) - a single
-            # report is for one specific self.year, so only that year's
-            # range applies. Without this, a shared multi-year training
-            # table (unlike the old one-file-per-year CSVs, which were
-            # never at risk of this) would leak another year's weeks into
-            # this report just because they share a season name.
-            #
-            # A range is "this year's" if it STARTS in self.year, matching
-            # the filename convention every season is already labeled by
-            # (sportadmin_vinter_2025.csv is the winter season starting in
-            # 2025, spanning into 2026 - not "any range touching 2025",
-            # which would also wrongly pull in the tail end of a vinter
-            # range that STARTED the year before).
             year = self.year
-            season_ranges = [(s, e) for s, e in all_ranges if s[0] == year]
+            season_ranges = getattr(self.args, "season_week_ranges", {}).get((season, year))
             if not season_ranges:
-                configured = ", ".join(f"{s[0]}w{s[1]}-{e[0]}w{e[1]}" for s, e in all_ranges)
                 raise SystemExit(
-                    f"WARNING: SEASON_WEEKS_{season.upper()} ({configured}) has no "
-                    f"range covering {year} - add one covering {year} to .settings "
-                    f"and retry")
+                    f"WARNING: no tabs.json entry for season={season!r} "
+                    f"year={year} (or it has no 'weeks'); refusing to build a "
+                    f"training-attendance trend without a defined week range - "
+                    f"add one and retry")
 
         built = []
         pre_season_count = 0
@@ -386,9 +338,9 @@ class SportadminGamesAnalyzer:
         if season_ranges is not None and pre_season_count > 0 and not built:
             configured = ", ".join(f"{s[0]}w{s[1]}-{e[0]}w{e[1]}" for s, e in season_ranges)
             raise SystemExit(
-                f"WARNING: SEASON_WEEKS_{season.upper()} ({configured}) matched "
-                f"none of the {pre_season_count} training session(s) "
-                f"- likely the wrong year(s); check .settings")
+                f"WARNING: tabs.json's weeks for season={season!r} year={year} "
+                f"({configured}) matched none of the {pre_season_count} "
+                f"training session(s) - check tabs.json")
 
         columns = ["date", "date_str", "iso_year", "iso_week", "weekday",
                    "activity_id", "activity_name", "player name", "state",
@@ -1162,15 +1114,12 @@ if __name__ == "__main__":
     if args.out_dir is None:
         args.out_dir = settings.get("ANALYZER_OUT_DIR", "").strip()
 
-    args.season_week_ranges = {}
-    for season in SEASONS:
-        key = f"SEASON_WEEKS_{season.upper()}"
-        try:
-            parsed = parse_season_weeks(settings.get(key, ""))
-        except ValueError as e:
-            parser.error(str(e))
-        if parsed is not None:
-            args.season_week_ranges[season] = parsed
+    try:
+        tabs = load_tabs()
+    except ValueError as e:
+        parser.error(str(e))
+    args.season_week_ranges = {(tab["season"], tab["year"]): tab["weeks"]
+                                for tab in tabs if tab["weeks"] is not None}
 
     if db_mode:
         if args.season is not None:

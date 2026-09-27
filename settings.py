@@ -19,6 +19,16 @@ def default_path():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".settings")
 
 
+def default_tabs_path():
+    """Return the tabs.json path (see tabs.py), preferring the current
+    directory - same lookup convention as default_path(). Overridden by
+    TABS_CONFIG in .settings, which callers check themselves (tabs.py)."""
+    cwd_path = os.path.join(os.getcwd(), "tabs.json")
+    if os.path.exists(cwd_path):
+        return cwd_path
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "tabs.json")
+
+
 def load_settings(path=None):
     """Read simple KEY=VALUE lines from an optional .settings file. Missing
     file is not an error - just returns {}."""

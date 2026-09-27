@@ -29,67 +29,90 @@ is missing.
     # location; a match counts as "home" if any of them match, else "away".
     HOME_LOCATIONS="<location1>","<location2>"
 
-    # sportadmin_scraper.py: path+filename prefix to write the scraped CSV
-    # to; the scraper appends .csv (and .run{k}.csv/_verify.jsonl next to
-    # it). Falls back to ./sportadmin.csv if unset.
+    # sportadmin_scraper.py --verify only: path+filename prefix for
+    # PREFIX_verify.jsonl (the one remaining file-based output - a QA
+    # artifact for the scrape process itself, not scraped data; see
+    # "Verification" below). Falls back to ./sportadmin if unset.
     SCRAPER_OUTPUT=output_scraper/sportadmin
 
+    # sportadmin_scraper.py: SQLite database to write scraped data to.
+    # Falls back to output_scraper/sportadmin.db if unset.
+    SCRAPER_DB=output_scraper/sportadmin.db
+
     # sportadmin_analyzer.py: directory to write the network graph HTML
-    # to, named after the input CSV (e.g. sportadmin_vår_2025.csv ->
-    # sportadmin_vår_2025.html). Falls back to the current directory
-    # if unset.
+    # to, named after the report (e.g. sportadmin_vår_2025.html). Falls
+    # back to the current directory if unset.
     ANALYZER_OUT_DIR=output_analyzer
 
-    # sportadmin_analyzer.py: which calendar weeks belong to each training
-    # season, since (unlike matches) training/Närvaro data has no season
-    # marker of its own — it's scraped as one continuous stream per
-    # calendar year. Comma-separated YYWW-YYWW ranges (2-digit year +
-    # 2-digit ISO week at both ends), so a range can cross a year boundary
-    # cleanly, e.g. a vinter season running from November into February.
-    # Multiple ranges per season are allowed, for years whose break weeks
-    # fall differently. Weeks in the gap between one season's end and the
-    # next one's start (the actual school break) are intentionally
-    # excluded from every season's chart.
-    #
-    # There is deliberately no default: analyzing a training file whose
-    # season isn't configured here (or whose configured range doesn't
-    # cover the year it's actually in) is a fatal error, not a silent
-    # fallback to the unscoped full year — see "Training attendance
-    # trend" below.
-    SEASON_WEEKS_VÅR=2512-2525,2612-2625
-    SEASON_WEEKS_HÖST=2532-2544,2632-2644
-    SEASON_WEEKS_VINTER=2445-2508,2545-2608
+    # Both tools: path to tabs.json (see "Config-driven batch mode"
+    # below). Falls back to ./tabs.json if unset.
+    TABS_CONFIG=tabs.json
 
 Each key can also be set for a single run via a matching CLI flag
-(`--home-locations`, scraper's `--output`, analyzer's `--out-dir`), which
-takes precedence over `.settings`. The scraper writes filenames that vary
-by scope (series/year/date range — see below), so unlike the other two,
-the analyzer's input CSV isn't a `.settings` default: it's a required
-positional argument on every run.
+(`--home-locations`, scraper's `--db-path`, analyzer's `--out-dir`), which
+takes precedence over `.settings`.
 
 ### Run commands inside pipenv
-    pipenv run python3 sportadmin_scraper.py --series-pattern vår --year 2025
-    pipenv run python3 sportadmin_analyzer.py
+    pipenv run python3 sportadmin_scraper.py       # scrapes every tab in tabs.json
+    pipenv run python3 sportadmin_analyzer.py output_scraper/sportadmin.db
 
 Headful under Xvfb via `./run.sh`. Set `HEADLESS=1` to run headless.
 
+### Config-driven batch mode: tabs.json
+A club's season calendar - which (season, year) "tabs" exist, and what
+calendar weeks scope each one's training-attendance data - lives in one
+JSON file, `tabs.json` (path: `TABS_CONFIG` in `.settings`, default
+`./tabs.json`). Unlike `.settings`/`.credentials` it's not git-ignored:
+it isn't secret, and its year-to-year history is worth keeping.
+
+    [
+      {"season": "vår", "year": 2025, "weeks": "2501-2525"},
+      {"season": "höst", "year": 2025, "weeks": "2530-2545"},
+      {"season": "vinter", "year": 2025, "weeks": "2546-2611"},
+      {"season": "vår", "year": 2026, "weeks": "2612-2625"},
+      {"season": "höst", "year": 2026, "weeks": "2630-2645"}
+    ]
+
+`weeks` is a comma-separated list of `YYWW-YYWW` ranges (2-digit year +
+2-digit ISO week at both ends, so a range can cross a year boundary
+cleanly, e.g. `2546-2611` for a vinter season running November into
+February) - almost always one range, since a tab is already one specific
+year. `series_pattern` is optional and defaults to `season` - spell it
+out only for a tab that needs a different regex (e.g. a specific
+team/age group).
+
+Running `sportadmin_scraper.py` with **no scrape-scope flag at all**
+(neither `--series-pattern` nor `--trainings`) loads `tabs.json` and, in
+one invocation: scrapes each tab's matches, then scrapes training +
+Närvaro once per *distinct year* across all tabs (not once per tab -
+Kallelser has no season concept, so vår 2025 and höst 2025 share one
+training scrape). Giving `--series-pattern`/`--trainings` explicitly
+still works exactly as a single one-off scrape, bypassing `tabs.json`
+entirely - useful for re-scraping just one season without touching every
+tab. `sportadmin_analyzer.py` reads the same file for training's
+week-range scoping (see "Training attendance trend" below) - one source
+of truth for both scripts.
+
 ## Tools
 ### sportadmin_scraper.py
-Scrapes every match in the matching series/period and writes
-`date,matchid,series,player_name,state,location` rows to `sportadmin.csv`
-(delimiter `,`, quotechar `|`). One row per club member per match, taken from
-the four attendance tabs (`Kommer`, `Kommer ej`, `Ej svarat`, `Ej kallad`).
+Scrapes every match in the matching series/period and writes to the
+`matches` table of a SQLite database (`sportadmin_db.py`'s schema;
+`--db-path`, default `SCRAPER_DB` from `.settings` or
+`output_scraper/sportadmin.db`) - upserted by `(match_number,
+player_name)`, so re-scraping any range is idempotent, never duplicating
+rows. One row per club member per match, taken from the four attendance
+tabs (`Kommer`, `Kommer ej`, `Ej svarat`, `Ej kallad`).
 
 Key flags:
 
 | flag | meaning |
 |---|---|
-| `--series-pattern RE` | regex matched against series link names (e.g. `vår`) |
+| `--series-pattern RE` | regex matched against series link names (e.g. `vår`); omit along with `--trainings` for config-driven batch mode (see above) |
 | `--year YYYY` | Period dropdown selection (default: current year) |
 | `--start-date` / `--end-date` | keep only matches in the range (default: no bound on that side) |
-| `--runs N` | scrape N times; write `PREFIX.run{k}.csv` + a majority-merged `PREFIX.csv` |
-| `--output PREFIX` | output path prefix (default: `SCRAPER_OUTPUT` from `.settings` or `./sportadmin` if unset, with `--series-pattern`/`--year` appended (defaulted if not given) plus `--start-date`/`--end-date` appended only if given, e.g. `sportadmin_vår_2025.csv`; the directory is created if missing) |
-| `--verify` | run per-match consistency checks; write `PREFIX_verify.jsonl` |
+| `--runs N` | scrape N times; upsert a majority-vote merge of the N attempts (guards against transient per-run site flakiness) |
+| `--db-path PATH` | SQLite database to write to (default: `SCRAPER_DB` from `.settings`, or `output_scraper/sportadmin.db`) |
+| `--verify` | run per-match consistency checks; write `PREFIX_verify.jsonl` (the one remaining file-based output) |
 | `--max-matches N` | stop after N matches (tuning aid) |
 | `--debug` | verbose logging |
 
@@ -101,14 +124,15 @@ then scroll-harvested until every row is read.
 
 #### Training sessions (`--trainings`)
 `--trainings` switches the whole run to scrape training sessions from the
-"Kallelser" tab instead of matches from "Matcher" — writes
+"Kallelser" tab instead of matches from "Matcher" — upserts
 `date,activity_id,activity_name,player_name,state,location,excused,comment`
-rows to `PREFIX_training.csv` (the `_training` suffix is always appended
-last, after any `--series-pattern`/`--year`/date scope, e.g.
-`sportadmin_vår_2026_training.csv`). Only `Kommer`/`Kommer ej` are
-collected (not `Ej svarat`/`Ej kallad`); for `Kommer ej` rows the member's
-free-text "Kommentar" is captured too. `excused` is always written blank
-by the scraper — see `classify_absences.py` below for how it gets filled in.
+rows into the `training` table, by `(activity_id, player_name)` - a
+re-scrape never overwrites an existing `excused` classification, since a
+freshly scraped row's own `excused` is always blank anyway. Only
+`Kommer`/`Kommer ej` are collected (not `Ej svarat`/`Ej kallad`); for
+`Kommer ej` rows the member's free-text "Kommentar" is captured too.
+`excused` is always written blank by the scraper — see
+`classify_absences.py` below for how it gets filled in.
 
 `--activity-type`/`--activity-name` (both default `Träning`) select the
 "Typ" filter on the Kallelser page and the expected activity name. These are
@@ -121,40 +145,55 @@ rather than silently assumed. `--verify` is not supported together with
 
 `--trainings` also scrapes actual attendance from the separate "Närvaro" ->
 "Rapportera närvaro" grid (the coach's real, ground-truth presence marks —
-distinct from the self-reported "Kommer"/"Kommer ej" above), writing
-`date,activity_id,player_name,state` (`state` is `present` or `absent`) to
-`PREFIX_narvaro.csv` — a sibling to, not chained after, `PREFIX_training.csv`
-(e.g. `sportadmin_vår_2026_narvaro.csv`). This runs automatically, once per
-invocation regardless of `--runs N` (it's a single read of already
-coach-confirmed data, not subject to the live-tab-race flakiness `--runs`
-exists for elsewhere). Its `activity_id` is a different id namespace than
-the training CSV's — the two are only ever cross-referenced by date, at
-analysis time (see "Training attendance trend" below).
+distinct from the self-reported "Kommer"/"Kommer ej" above), upserting
+`date,activity_id,player_name,state` (`state` is `present` or `absent`)
+into the `narvaro` table - keyed on the *full row*, not just
+`(activity_id, player_name)`, since the source data has genuine duplicate
+`(activity_id, player_name)` pairs with conflicting present/absent states
+(concentrated on a handful of names, likely coaches/leaders double-listed
+on the roster) that a narrower key would silently collapse. This runs
+automatically, once per invocation regardless of `--runs N` (it's a
+single read of already coach-confirmed data, not subject to the
+live-tab-race flakiness `--runs` exists for elsewhere). Its `activity_id`
+is a different id namespace than the training table's - the two are only
+ever cross-referenced by date, at analysis time (see "Training attendance
+trend" below).
 
 #### classify_absences.py
 An intermediate step between scraping and analysis, in two commands and
 with no API key or extra dependency required — classification is done by
 whichever LLM is driving the script (e.g. Claude Code itself, reading the
-export and judging each comment directly), not by a separate API call:
+export and judging each comment directly), not by a separate API call.
+Works against either a training CSV (legacy) or a database's `training`
+table (dispatched by file extension - a `.db` path uses SQL):
 
-    pipenv run python3 classify_absences.py export training.csv comments.json
+    pipenv run python3 classify_absences.py export sportadmin.db comments.json
     # the LLM reads comments.json and writes classifications.json:
     #     {"<id>": "ok"|"not"|"", ...}
-    pipenv run python3 classify_absences.py apply training.csv classifications.json
+    pipenv run python3 classify_absences.py apply sportadmin.db classifications.json
 
 `export` collects every un-reviewed `Kommer ej` row with a comment (blank
 `excused`) into a JSON file, one `{id, date, player, comment}` per row.
 Each `id` should then be classified `ok` (illness, injury, or a
 conflicting organized activity — an excused absence), `not` (travel, a
 social event, or another discretionary reason), or `""` if genuinely
-unclear — leaving it for a human to decide (`excused` is a plain CSV
-field, editable by hand with no script needed either way). `apply` writes
-those classifications back into the CSV. Already-classified rows are
-never re-exported, so it's safe to run export+apply again after scraping
-new sessions — only what's new comes up.
+unclear — leaving it for a human to decide. `apply` writes those
+classifications back. Already-classified rows are never re-exported, so
+it's safe to run export+apply again after scraping new sessions — only
+what's new comes up.
 
-`excused == "ok"` rows are what the analyzer's "Närvaro+ursäkt" attendance
-curve credits as attendance on top of actual Närvaro presence — see below.
+A `Kommer ej` row with **no comment at all** - no reason given - needs no
+judgment call, so it's handled separately, deterministically:
+
+    pipenv run python3 classify_absences.py no-reason sportadmin.db
+
+marks every such row `not` (a `Kommer ej` with nothing said in its
+defense is treated as not excused). Only touches rows still blank, so
+it's likewise safe to re-run.
+
+`excused == "ok"` rows are what the analyzer's "Rapporterad närvaro +
+anmäld Kommer ej" attendance curve credits as attendance on top of actual
+Närvaro presence — see below.
 
 ### Verification
 
@@ -165,43 +204,52 @@ every `(matchid, player)` unique across tabs, every state in the known set,
 no dirty names. Nothing is ever discarded: all harvested rows are written and
 anything suspect is flagged in the jsonl (`grep '"result": "warn"'`).
 
-`verify_scrape.py` re-runs the CSV-checkable subset offline, plus cross-run
-determinism and an optional `--baseline` diff:
-
-    ./run_verify.sh sportadmin_vt25.csv        # 5 runs + checks vs a baseline
-    ./run_10x.sh sportadmin_vt25.csv           # 10 runs (thin wrapper around run_verify.sh)
-    pipenv run python verify_scrape.py --csv sportadmin.csv --season vår
+`verify_scrape.py`/`run_verify.sh`/`run_10x.sh` re-run the CSV-checkable
+subset offline, plus cross-run determinism and an optional `--baseline`
+diff - **currently broken**: they still call the scraper's old
+`--output PREFIX` flag, removed when scraping became database-backed.
+Fixing their CSV-era workflow for the database is a separate, not yet
+done task; `--verify`'s own `PREFIX_verify.jsonl` above is unaffected and
+still works.
 
 Note: when re-scraping a past season, the `Ej kallad` tab reflects *current* club
 membership — players who have since left will be absent (and the tab labels
 exclude them too), so an old baseline can legitimately differ by those names.
 
 ### sportadmin_analyzer.py
-Reads `sportadmin.csv` and prints player statistics to the console:
+Reads scraped data and prints player statistics to the console:
 * Total reported availability, pre-reported or actually played.
 * How many times each player played in each series.
 * Which weekends players played multiple games.
 
-    pipenv run python3 sportadmin_analyzer.py sportadmin.csv
+    pipenv run python3 sportadmin_analyzer.py output_scraper/sportadmin.db
 
-`INPUT` (the raw scraped CSV) is a required positional argument — the
-scraper's output filenames vary by scope (series/year/date range), so
-there's no fixed default to fall back to. `INPUT` can also be a directory,
-in which case every `*.csv` file directly inside it is analyzed in turn
-(each writing its own network graph HTML, plus one shared `index.html` —
-see `generate_index.py` below); with `--season`, a file missing that
-season is skipped with a warning rather than aborting the batch. Flags:
-`--season {vår,höst,vinter}` (only analyze that season; without it, every
-season in each file is analyzed together, labeled `alla`),
-`--list` (print the seasons present across the input CSV(s) and exit,
-instead of analyzing),
-`-o`/`--obfuscate` (replace player names with `Player_NN` everywhere, as
-in the samples below), and `--home-locations PATTERN [PATTERN ...]`
-(regex fragments matched against each match's venue; a match is "home" if
-any pattern matches, else "away" — the availability and played-per-series
-tables split their bars into home/away). With no `--home-locations` given,
-it falls back to `HOME_LOCATIONS` (comma-separated) in a `.settings` file
-next to the script, e.g.:
+`INPUT` is a required positional argument, dispatched by extension:
+- a path ending in `.db` reads from that SQLite database. With no
+  `--season`/`--year`, batch mode analyzes every `(season, year)` found
+  in the `matches` table (each writing its own network graph HTML, plus
+  one shared `index.html` — see `generate_index.py` below); giving both
+  together analyzes just that one instead (giving only one is an error -
+  ambiguous).
+- anything else is the legacy CSV path: a single scraped CSV file, or a
+  directory of them (every `*.csv` file directly inside it, excluding
+  `_training.csv`/`_narvaro.csv` siblings); with `--season`, a file
+  missing that season is skipped with a warning rather than aborting the
+  batch.
+
+Flags: `--season {vår,höst,vinter}` (CSV input: only analyze that season
+out of the file, labeling anything else `alla`; `.db` input: paired with
+`--year`, select a single report - see above), `--year YYYY` (`.db`
+input only), `--list` (print the seasons present - CSV: in the input
+file(s); `.db`: `"season year"` pairs across the whole database - and
+exit, instead of analyzing), `-o`/`--obfuscate` (replace player names
+with `Player_NN` everywhere, as in the samples below), and
+`--home-locations PATTERN [PATTERN ...]` (regex fragments matched
+against each match's venue; a match is "home" if any pattern matches,
+else "away" — the availability and played-per-series tables split their
+bars into home/away). With no `--home-locations` given, it falls back to
+`HOME_LOCATIONS` (comma-separated) in a `.settings` file next to the
+script, e.g.:
 
     HOME_LOCATIONS="<location1>","<location2>"
 
@@ -212,8 +260,8 @@ separated Swedish abbreviations, e.g. `mån,ons`; restricts which weekdays'
 *training* sessions count toward the attendance-trend report below — it
 has no effect on the match-based reports).
 
-It also writes an HTML file into that directory, named after the input CSV
-(e.g. `sportadmin_vår_2025.csv` -> `sportadmin_vår_2025.html`): an
+It also writes an HTML file into that directory, named after the report
+(e.g. `sportadmin_vår_2025.html`): an
 interactive force-directed graph of which players actually played matches
 together, clustered live in the browser — a k-clique-percolation algorithm
 re-runs as you drag the "Minst
@@ -226,41 +274,43 @@ reports above, rendered as bar tables. Open the file directly in a
 browser; it needs no server.
 
 #### Training attendance trend
-If `INPUT`'s directory also has a sibling `..._training.csv` (as written by
-`sportadmin_scraper.py --trainings`, e.g. `sportadmin_vår_2025.csv` ->
-`sportadmin_vår_2025_training.csv`), it's picked up automatically — no flag
-needed — and adds one more console report plus a chart panel in the HTML
-page: a glidande (sliding) 4-week average of each player's training
-attendance, one point per calendar week.
+Training/Närvaro data is picked up automatically for every report — no
+flag needed — and adds one more console report plus a chart panel in
+the HTML page: a glidande (sliding) 4-week average of each player's
+training attendance, one point per calendar week. (CSV input: from a
+sibling `..._training.csv`/`..._narvaro.csv` file next to `INPUT`, e.g.
+`sportadmin_vår_2025.csv` -> `sportadmin_vår_2025_training.csv`.)
 
-Unlike matches, a training/Närvaro file has no season marker of its own —
-it's scraped as one continuous stream for a whole calendar year, so the
-same file is what every season's `INPUT` finds as its sibling. Which
-season `INPUT` belongs to is detected the same way `--list` does (from the
-season word appearing in its own match rows), and that season's
-`SEASON_WEEKS_*` range from `.settings` (see "Settings" above) is used to
-keep only training sessions in those calendar weeks — so vår/höst/vinter
-each get their own scoped slice of the file rather than all three showing
-the identical full year. A season with no configured range, or one whose
-configured range doesn't cover any session actually in the file (e.g. the
-wrong year), is a fatal error: the tool refuses to build a training-
-attendance trend that would otherwise silently include the wrong weeks.
-`INPUT` files with no detectable season (rare — a hand-supplied `--output`)
-skip this filter entirely and use the whole file, as before.
+Unlike matches, training/Närvaro has no season marker of its own — it's
+scraped as one continuous stream per calendar year (or, database-backed,
+one shared table spanning every year ever scraped). Which season a
+report belongs to is detected the same way `--list` does (from the
+season word appearing in its own match rows, or from the `(season, year)`
+being built directly in `.db` batch mode), and that `(season, year)`
+tab's `weeks` range from `tabs.json` (see "Config-driven batch mode"
+above) is used to keep only training sessions in those calendar weeks —
+so vår/höst/vinter each get their own scoped slice rather than all three
+showing the identical full history. A `(season, year)` with no matching
+tab in `tabs.json` (or one with no `weeks`), or a tab whose range doesn't
+cover any session actually in the data (e.g. the wrong year), is a fatal
+error: the tool refuses to build a training-attendance trend that would
+otherwise silently include the wrong weeks. A report with no detectable
+season at all (rare — a hand-supplied CSV `--output`) skips this filter
+entirely and uses the whole file, as before.
 
-If a sibling `..._narvaro.csv`
-(actual coach-confirmed attendance, see above) is *also* present, up to
+If Närvaro data is *also* present, up to
 three curves are shown instead of one:
 
-* **Kommer** (blue) — the player's self-reported "Kommer" rate: `(their
+* **Anmäld Kommer** (blue) — the player's self-reported "Kommer" rate: `(their
   Kommer count in the trailing 8 weeks) / (every training session that
   actually happened in those 8 weeks)`. Always present, and its own
   denominator is unaffected by whether Närvaro data exists — a player
   absent from Kallelser for a whole window shows 0%, not blank (a window
   with zero sessions at all shows blank).
-* **Närvaro** (green) and **Närvaro+ursäkt** (red) — only shown when a
-  matching `_narvaro.csv` was loaded, and only for training dates that
-  appear in *both* files (a training Kallelser knows about but the coach
+* **Registrerad närvaro** (green) and **Rapporterad närvaro + anmäld
+  "Kommer ej" med godkänd anledning** (red) — only shown when Närvaro
+  data was loaded, and only for training dates that
+  appear in *both* sources (a training Kallelser knows about but the coach
   hasn't logged attendance for yet is excluded from these two curves'
   denominator entirely, rather than counting as 0 sessions or an automatic
   absence). Green is the actual-presence rate; red additionally credits
@@ -274,13 +324,13 @@ three curves are shown instead of one:
   presence) rather than one rate with an adjustment on top.
 
 The console report's sparkline/percentage columns show whichever curves
-are available (Kommer always; Närvaro/Närvaro+ursäkt only alongside a
-loaded `_narvaro.csv`), sorted by the most complete curve's latest value
-(red if present, else blue) descending. The HTML page mirrors this with a
-legend and up to three lines — blue, then green, then red layered on top —
-name left / chart center / latest value (same "most complete curve"
-choice) right, with a gap in any line wherever a week had no data rather
-than interpolating across it.
+are available (blue always; green/red only alongside loaded Närvaro
+data), sorted by the most complete curve's latest value (red if present,
+else blue) descending. The HTML page mirrors this with a legend (green,
+then red, then blue, stacked vertically) and up to three lines — blue,
+then green, then red layered on top — name left / chart center / latest
+value (same "most complete curve" choice) right, with a gap in any line
+wherever a week had no data rather than interpolating across it.
 
 ### generate_index.py
 Builds `index.html` in the analyzer's output directory: a horizontal tab

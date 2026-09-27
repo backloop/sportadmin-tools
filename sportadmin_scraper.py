@@ -19,6 +19,7 @@ from credentials import load_credentials
 from settings import load_settings
 import sa_checks
 import sportadmin_db
+from tabs import load_tabs, distinct_years
 
 DEFAULT_TIMEOUT = 10_000
 
@@ -1769,6 +1770,62 @@ def _write_jsonl(path, records):
     log.info("wrote %d verify records -> %s", len(records), path)
 
 
+def _scrape_and_write(sp, conn, db_path, email, password, trainings,
+                       series_pattern, year, start_date, end_date,
+                       activity_type, activity_name, runs, max_matches):
+    """Run one scrape - matches for (series_pattern, year), or training +
+    Närvaro for year - merging --runs attempts (majority vote) if runs>1,
+    and upsert the result into conn. Used for both a single explicit-flags
+    invocation and once per tabs.json entry/distinct year in config-driven
+    batch mode. Returns 2 if any nondeterminism was found across runs
+    (matching this script's existing exit-code convention), else 0."""
+    exit_delta = 0
+    all_runs = []
+    for k in range(1, runs + 1):
+        if runs > 1:
+            log.info("=== run %d/%d ===", k, runs)
+        if trainings:
+            rows = sp.collect_trainings(email, password, start_date, end_date,
+                                        activity_type, activity_name,
+                                        year=year, run_idx=k,
+                                        max_matches=max_matches)
+        else:
+            rows = sp.collect(email, password, start_date, end_date,
+                              series_pattern, year, run_idx=k,
+                              max_matches=max_matches)
+        all_runs.append(rows)
+
+        if trainings and k == 1:
+            # Actual attendance, not subject to the live-tab-race
+            # flakiness --runs exists for - scraped once regardless of
+            # --runs N.
+            narvaro_rows = sp.collect_narvaro(year, activity_name)
+            n = sportadmin_db.upsert_narvaro(conn, narvaro_rows)
+            conn.commit()
+            log.info("wrote %d/%d narvaro rows -> %s (rest already present)",
+                      n, len(narvaro_rows), db_path)
+
+    if runs > 1:
+        merged, nondet = (sa_checks.row_majority_training(all_runs) if trainings
+                          else sa_checks.row_majority(all_runs))
+        if nondet:
+            exit_delta = 2
+            log.warning("%d non-deterministic (id,player) keys across %d runs",
+                        len(nondet), runs)
+            for nd in nondet[:20]:
+                log.warning("  nondeterministic: %s", nd)
+    else:
+        merged = all_runs[0] if all_runs else []
+
+    if merged:
+        n = (sportadmin_db.upsert_training(conn, merged) if trainings
+             else sportadmin_db.upsert_matches(conn, merged))
+        conn.commit()
+        log.info("wrote %d rows -> %s", n, db_path)
+
+    return exit_delta
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(
         description="Scrape SportAdmin match attendance into a SQLite database.")
@@ -1827,6 +1884,14 @@ if __name__ == "__main__":
         ap.error("--verify is not supported together with --trainings "
                  "(sa_checks/verify_scrape are match-specific)")
 
+    # Config-driven batch mode: neither a scrape scope was given at all -
+    # the normal case now that tabs.json exists (see tabs.py). Giving
+    # --series-pattern or --trainings explicitly bypasses tabs.json
+    # entirely, for a one-off re-scrape of a single season/training year
+    # without touching every tab - checked here, before either gets its
+    # usual default value below.
+    batch_mode = args.series_pattern is None and not args.trainings
+
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -1837,11 +1902,21 @@ if __name__ == "__main__":
     runs = args.repeat if args.repeat is not None else args.runs
     runs = max(1, runs)
 
-    args.year = args.year or datetime.now().strftime("%Y")
-    args.series_pattern = args.series_pattern or ""
-    # --start-date/--end-date stay None when not given - no date filtering
-    # is applied (see SportadminGamesScraper.collect()) - rather than
-    # silently defaulting to a wide range.
+    if batch_mode:
+        try:
+            tabs = load_tabs()
+        except ValueError as e:
+            ap.error(str(e))
+        if not tabs:
+            ap.error("no tabs.json found (or it's empty) - see "
+                     "settings.default_tabs_path()/TABS_CONFIG, or pass "
+                     "--series-pattern/--trainings explicitly for a one-off scrape")
+    else:
+        args.year = args.year or datetime.now().strftime("%Y")
+        args.series_pattern = args.series_pattern or ""
+        # --start-date/--end-date stay None when not given - no date
+        # filtering is applied (see SportadminGamesScraper.collect()) -
+        # rather than silently defaulting to a wide range.
 
     db_path = args.db_path or load_settings().get("SCRAPER_DB", "").strip() \
         or os.path.join("output_scraper", "sportadmin.db")
@@ -1850,13 +1925,20 @@ if __name__ == "__main__":
         os.makedirs(db_dir, exist_ok=True)
 
     if args.verify:
-        # The one remaining file-based output - a QA artifact for the scrape
-        # process itself, not scraped data, so it keeps the old prefix scheme.
-        scope_parts = [re.sub(r"[^0-9A-Za-zÅÄÖåäö]+", "-", v).strip("-")
-                       for v in (args.series_pattern, args.year, args.start_date, args.end_date)
-                       if v]
         base = load_settings().get("SCRAPER_OUTPUT", "").strip() or "sportadmin"
-        verify_prefix = "_".join([base] + scope_parts)
+        if batch_mode:
+            # One combined verify file for the whole batch run, rather
+            # than the single-invocation PREFIX scheme below (which has
+            # nothing to key on - a batch run covers every tab at once).
+            verify_prefix = f"{base}_batch"
+        else:
+            # The one remaining file-based output - a QA artifact for the
+            # scrape process itself, not scraped data, so it keeps the
+            # old prefix scheme.
+            scope_parts = [re.sub(r"[^0-9A-Za-zÅÄÖåäö]+", "-", v).strip("-")
+                           for v in (args.series_pattern, args.year, args.start_date, args.end_date)
+                           if v]
+            verify_prefix = "_".join([base] + scope_parts)
         verify_dir = os.path.dirname(verify_prefix)
         if verify_dir:
             os.makedirs(verify_dir, exist_ok=True)
@@ -1870,61 +1952,37 @@ if __name__ == "__main__":
     exit_code = 0
     with sync_playwright() as playwright:
         sp = SportadminGamesScraper(playwright, verify=args.verify)
-        all_runs = []
         try:
-            for k in range(1, runs + 1):
-                if runs > 1:
-                    log.info("=== run %d/%d ===", k, runs)
-                if args.trainings:
-                    rows = sp.collect_trainings(email, password, start_date, end_date,
-                                                args.activity_type, args.activity_name,
-                                                year=args.year, run_idx=k,
-                                                max_matches=args.max_matches)
-                else:
-                    rows = sp.collect(email, password, start_date, end_date,
-                                      args.series_pattern, args.year, run_idx=k,
-                                      max_matches=args.max_matches)
-                all_runs.append(rows)
-
-                if args.trainings and k == 1:
-                    # Actual attendance, not subject to the live-tab-race
-                    # flakiness --runs exists for - scraped once regardless
-                    # of --runs N.
-                    narvaro_rows = sp.collect_narvaro(args.year, args.activity_name)
-                    n = sportadmin_db.upsert_narvaro(conn, narvaro_rows)
-                    conn.commit()
-                    log.info("wrote %d/%d narvaro rows -> %s (rest already present)",
-                              n, len(narvaro_rows), db_path)
+            if batch_mode:
+                for tab in tabs:
+                    log.info("=== matches: %s %d ===", tab["season"], tab["year"])
+                    exit_code = exit_code or _scrape_and_write(
+                        sp, conn, db_path, email, password, trainings=False,
+                        series_pattern=tab["series_pattern"], year=str(tab["year"]),
+                        start_date=None, end_date=None,
+                        activity_type=args.activity_type, activity_name=args.activity_name,
+                        runs=runs, max_matches=args.max_matches)
+                for year in distinct_years(tabs):
+                    log.info("=== training: %d ===", year)
+                    exit_code = exit_code or _scrape_and_write(
+                        sp, conn, db_path, email, password, trainings=True,
+                        series_pattern=None, year=str(year),
+                        start_date=None, end_date=None,
+                        activity_type=args.activity_type, activity_name=args.activity_name,
+                        runs=runs, max_matches=args.max_matches)
+            else:
+                exit_code = exit_code or _scrape_and_write(
+                    sp, conn, db_path, email, password, trainings=args.trainings,
+                    series_pattern=args.series_pattern, year=args.year,
+                    start_date=start_date, end_date=end_date,
+                    activity_type=args.activity_type, activity_name=args.activity_name,
+                    runs=runs, max_matches=args.max_matches)
         except PlaywrightTimeoutError as e:
             log.error("PlaywrightTimeoutError: %s", e)
             traceback.print_exc()
             exit_code = 1
         finally:
             sp.close()
-
-        if runs > 1 and all_runs:
-            if args.trainings:
-                merged, nondet = sa_checks.row_majority_training(all_runs)
-            else:
-                merged, nondet = sa_checks.row_majority(all_runs)
-            if nondet:
-                exit_code = exit_code or 2
-                log.warning("%d non-deterministic (id,player) keys across %d runs",
-                            len(nondet), runs)
-                for nd in nondet[:20]:
-                    log.warning("  nondeterministic: %s", nd)
-        elif all_runs:
-            merged = all_runs[0]
-        else:
-            merged = []
-
-        if merged:
-            if args.trainings:
-                n = sportadmin_db.upsert_training(conn, merged)
-            else:
-                n = sportadmin_db.upsert_matches(conn, merged)
-            conn.commit()
-            log.info("wrote %d rows -> %s", n, db_path)
 
         conn.close()
 
