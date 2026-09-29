@@ -70,7 +70,8 @@ it isn't secret, and its year-to-year history is worth keeping.
       {"season": "höst", "year": 2025, "weeks": "2530-2545"},
       {"season": "vinter", "year": 2025, "weeks": "2546-2611"},
       {"season": "vår", "year": 2026, "weeks": "2612-2625"},
-      {"season": "höst", "year": 2026, "weeks": "2630-2645"}
+      {"season": "höst", "year": 2026, "weeks": "2630-2645",
+       "series_order": ["A2", "A", "C4"]}
     ]
 
 `weeks` is a comma-separated list of `YYWW-YYWW` ranges (2-digit year +
@@ -80,6 +81,16 @@ February) - almost always one range, since a tab is already one specific
 year. `series_pattern` is optional and defaults to `season` - spell it
 out only for a tab that needs a different regex (e.g. a specific
 team/age group).
+
+`series_order` is optional too: the order that tab's match series appear
+in, for both the console reports and the HTML tables (e.g. `["A2", "A",
+"C4"]` to lead with the strongest team rather than the alphabetically
+first). Omit it for alphabetical, as before. A series the data has but the
+list doesn't is appended after it alphabetically, so one appearing
+mid-season still shows up; a name the data doesn't have is just absent.
+Note it also sets the *player* sort priority in the reports that rank
+players series-by-series - leading with `A2` ranks by A2 participation
+first, which is generally the point of setting it.
 
 Running `sportadmin_scraper.py` with **no scrape-scope flag at all**
 (neither `--series-pattern` nor `--trainings`) loads `tabs.json` and, in

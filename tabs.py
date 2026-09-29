@@ -21,6 +21,13 @@ Schema (a JSON array of objects):
 `series_pattern` is optional and defaults to `season` - true for every
 tab that exists in practice; only spell it out for a tab that needs a
 different regex (e.g. a specific team/age group).
+
+`series_order` is optional too: the order the tab's match series should be
+displayed in (e.g. ["A2", "A", "C4"] to lead with the strongest team
+rather than the alphabetically first). Omit it for today's behavior,
+alphabetical. Series present in the data but missing from the list are
+appended after it, alphabetically, so one appearing mid-season still shows
+up; names in the list that the data doesn't have are ignored.
 """
 
 import json
@@ -83,6 +90,11 @@ def load_tabs(path=None):
             raise ValueError(f"tab {tab!r} in {path!r} has unrecognized season "
                               f"{tab['season']!r} (expected one of: {', '.join(SEASONS)})")
         tab.setdefault("series_pattern", tab["season"])
+        order = tab.setdefault("series_order", None)
+        if order is not None and not (isinstance(order, list)
+                                     and all(isinstance(s, str) for s in order)):
+            raise ValueError(f"tab {tab!r} in {path!r}: 'series_order' must be a "
+                              f"list of series names, e.g. [\"A2\", \"A\", \"C4\"]")
         try:
             tab["weeks"] = parse_season_weeks(tab["weeks"])
         except ValueError as e:

@@ -516,7 +516,7 @@ class SportadminGamesAnalyzer:
             "season": self.season,
             "year": self.year,
             "matches": int(played['match number'].nunique()),
-            "series_list": sorted(played['series'].unique().tolist()),
+            "series_list": self._order_series(played['series'].unique().tolist()),
             "clique_k": self.CLIQUE_K,
             "nodes": nodes,
             "edges": edges,
@@ -826,6 +826,26 @@ class SportadminGamesAnalyzer:
         return rows
 
 
+    def _order_series(self, values):
+        """Put a collection of series names in display order: the current
+        (season, year) tab's "series_order" from tabs.json if it has one
+        (e.g. ["A2", "A", "C4"] to lead with the strongest team rather than
+        the alphabetically first), else alphabetical as before.
+
+        Anything the data has but the list doesn't is appended after it,
+        alphabetically, so a series appearing mid-season still shows up
+        instead of vanishing; names in the list the data doesn't have are
+        simply absent.
+
+        Note this also sets the player sort priority in the reports that
+        rank players series-by-series - leading with A2 sorts by A2
+        participation first, which is the point of configuring it."""
+        configured = getattr(self.args, "series_order", {}).get(
+            (self.season, getattr(self, "year", None))) or []
+        listed = [s for s in configured if s in values]
+        rest = sorted(s for s in values if s not in configured)
+        return listed + rest
+
     def _series_breakdown_table(self, states, sort_by_total):
         """Player x series match-count table for the given ReportState set,
         JSON-friendly equivalent of distribution_by_series()'s ASCII bar
@@ -839,7 +859,7 @@ class SportadminGamesAnalyzer:
         for (player, series, home_away), count in filtered_df.groupby(['player name', 'series', 'home_away']).size().items():
             counts[player][series][home_away] = int(count)
 
-        series_columns = sorted({s for c in counts.values() for s in c})
+        series_columns = self._order_series({s for c in counts.values() for s in c})
         players = list(counts.keys())
 
         def cell_total(p, s):
@@ -962,7 +982,7 @@ class SportadminGamesAnalyzer:
             .pivot(index="player name", columns="series", values="count")
 
         all_players = sorted(set(home_pivot.index) | set(away_pivot.index))
-        all_series = sorted(set(home_pivot.columns) | set(away_pivot.columns))
+        all_series = self._order_series(set(home_pivot.columns) | set(away_pivot.columns))
         home_pivot = home_pivot.reindex(index=all_players, columns=all_series, fill_value=0).fillna(0)
         away_pivot = away_pivot.reindex(index=all_players, columns=all_series, fill_value=0).fillna(0)
 
@@ -1120,6 +1140,8 @@ if __name__ == "__main__":
         parser.error(str(e))
     args.season_week_ranges = {(tab["season"], tab["year"]): tab["weeks"]
                                 for tab in tabs if tab["weeks"] is not None}
+    args.series_order = {(tab["season"], tab["year"]): tab["series_order"]
+                          for tab in tabs if tab["series_order"]}
 
     if db_mode:
         if args.season is not None:
