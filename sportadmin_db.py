@@ -70,6 +70,19 @@ CREATE TABLE IF NOT EXISTS narvaro (
 );
 CREATE INDEX IF NOT EXISTS idx_narvaro_date_player ON narvaro(date, player_name);
 CREATE INDEX IF NOT EXISTS idx_narvaro_activity ON narvaro(activity_id);
+
+-- How far each scrape scope has actually been SCANNED, which is not the
+-- same thing as the latest row it happens to hold. Inferring a cursor from
+-- MAX(date) is unsound: a future-dated row (as every pre-incremental full
+-- scrape produced) becomes "past" as time passes and drags the inferred
+-- cursor forward over dates that were never scanned, silently skipping
+-- them forever. Recording the scanned-through date as a fact about
+-- scraping instead closes that hole, and makes the first run after an
+-- upgrade bootstrap itself (no state row -> full past scan).
+CREATE TABLE IF NOT EXISTS scrape_state (
+    scope TEXT PRIMARY KEY,
+    scanned_through TEXT NOT NULL
+);
 """
 
 
@@ -87,6 +100,34 @@ def detect_row_season(series_name):
         if season in series_name:
             return season
     return None
+
+
+def scrape_scope(kind, year, season=None):
+    """Stable key for one scrape scope: 'matches:vår:2026' (per tab) or
+    'training:2026' (per calendar year, matching Kallelser's Grupp
+    selector, which has no season concept)."""
+    return f"{kind}:{season}:{year}" if season else f"{kind}:{year}"
+
+
+def get_scanned_through(conn, scope):
+    """The date this scope has been scanned through ('YYYY-MM-DD'), or None
+    if it never has - which means a caller should scan the scope's whole
+    history (bootstrap)."""
+    row = conn.execute(
+        "SELECT scanned_through FROM scrape_state WHERE scope=?",
+        (scope,)).fetchone()
+    return row[0] if row else None
+
+
+def set_scanned_through(conn, scope, date_str):
+    """Record that `scope` is now fully scanned through date_str. Only ever
+    moves forward, so an aborted run that got less far can't walk the
+    watermark backwards."""
+    conn.execute(
+        "INSERT INTO scrape_state (scope, scanned_through) VALUES (?, ?) "
+        "ON CONFLICT(scope) DO UPDATE SET "
+        "scanned_through=MAX(scrape_state.scanned_through, excluded.scanned_through)",
+        (scope, date_str))
 
 
 def upsert_matches(conn, rows):

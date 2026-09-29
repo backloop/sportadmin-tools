@@ -93,6 +93,50 @@ tab. `sportadmin_analyzer.py` reads the same file for training's
 week-range scoping (see "Training attendance trend" below) - one source
 of truth for both scripts.
 
+#### Incremental, past-only scraping
+Batch mode scrapes **only past events, and only the part it doesn't
+already have**, because a big extraction is exactly what makes this site
+flaky:
+
+- **Nothing in the future.** The scan always ends at today. Future
+  fixtures/sessions are never opened (their RSVPs aren't wanted anyway).
+- **A trailing re-verification window.** The scan starts 14 days
+  (`RESCRAPE_BUFFER_DAYS`) before the date that scope was last *scanned
+  through*, so recently-scraped rows get re-checked every run - late RSVP
+  changes and corrections land - while the settled bulk of a season is
+  never re-opened.
+- **First scrape of a scope** has no watermark to work from, so it scans
+  that scope's whole history up to today (still past-capped). This is also
+  what makes the upgrade automatic: an existing database has no watermarks
+  yet, so the first run after this change bootstraps itself.
+- `--force` ignores the watermark and re-scans everything up to today.
+
+The watermark lives in a `scrape_state` table and is a record of what was
+actually **scanned**, not an inference from the rows present. That
+distinction matters: a future-dated row (as every pre-incremental full
+scrape produced) becomes "past" as time passes, and a `MAX(date)`-style
+cursor would be dragged forward over dates that were never scanned,
+skipping them permanently. It also only ever moves forward, and only after
+a scrape that actually covered its whole window - a run cut short by
+`--max-matches`, an aborted walk (`row_walk_overrun`,
+`walk_aborted_by_exception`) or a crash leaves it where it was, so the
+uncovered remainder is picked up next time.
+
+What makes this cheap rather than cosmetic: the per-row date check runs
+*before* the row's detail page is opened, and a row skipped that way
+doesn't cost a list rebuild either (the list is only rebuilt when a detail
+page actually replaced it). Every run logs the ratio - measured live on
+one real tab, the same training walk went from **48 activities opened / 50
+list rebuilds** covering its whole history (~12 min) to **6 opened / 8
+rebuilds** for a three-week incremental window (~1.7 min). Before this
+change, a list rebuild happened once per *scanned* row regardless of
+whether anything was opened, and `load_trainings_page()` - the rebuild for
+training - is the flakiest call in the scraper.
+
+The tab's `weeks` range is deliberately **not** used as a scrape bound -
+it stays an analyzer-side concern, so a match rescheduled into a break, or
+off-season training, is still captured exactly as before.
+
 ## Tools
 ### sportadmin_scraper.py
 Scrapes every match in the matching series/period and writes to the
@@ -109,11 +153,12 @@ Key flags:
 |---|---|
 | `--series-pattern RE` | regex matched against series link names (e.g. `vår`); omit along with `--trainings` for config-driven batch mode (see above) |
 | `--year YYYY` | Period dropdown selection (default: current year) |
-| `--start-date` / `--end-date` | keep only matches in the range (default: no bound on that side) |
+| `--start-date` / `--end-date` | keep only matches in the range; checked *before* a row's detail page is opened, so an out-of-range row is nearly free. Overrides the computed window in batch mode |
+| `--force` | batch mode only: ignore the incremental cursor and re-scan everything up to today (still no future events) |
 | `--runs N` | scrape N times; upsert a majority-vote merge of the N attempts (guards against transient per-run site flakiness) |
 | `--db-path PATH` | SQLite database to write to (default: `SCRAPER_DB` from `.settings`, or `output_scraper/sportadmin.db`) |
 | `--verify` | run per-match consistency checks; write `PREFIX_verify.jsonl` (the one remaining file-based output) |
-| `--max-matches N` | stop after N matches (tuning aid) |
+| `--max-matches N` | stop after N matches/activities actually *opened* (tuning aid); rows skipped before their detail page opens don't count |
 | `--debug` | verbose logging |
 
 The attendance grid is Blazor Server (server-rendered DOM over a SignalR

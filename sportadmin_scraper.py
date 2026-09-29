@@ -7,7 +7,7 @@ import time
 import locale
 import logging
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 import argparse
 
 import csv
@@ -137,6 +137,10 @@ class SportadminGamesScraper:
         self.series_name = ""
         self.year_label = None
         self.period_set = False
+        # List-page rebuilds this run (see load_matches_page/
+        # load_trainings_page) - reported next to the number of
+        # matches/activities actually opened.
+        self._page_rebuilds = 0
 
         # training-mode (Kallelser) navigation state
         self.trainings_filter_set = False
@@ -296,6 +300,10 @@ class SportadminGamesScraper:
 
 
     def load_matches_page(self, series_pattern):
+        # Counted so a run can report list rebuilds vs. matches actually
+        # opened - the ratio is what the incremental/past-only window is
+        # meant to improve (it used to be one rebuild per scanned row).
+        self._page_rebuilds += 1
         # click on "Matcher" to return to the list of matches.
         self.page.get_by_role("link", name="Matcher").click()
 
@@ -921,28 +929,34 @@ class SportadminGamesScraper:
     def parse_single_match(self, row):
         """Open one match from the list and harvest all four attendance tabs.
 
-        Returns (rows, "") where rows is a list of
+        Returns (rows, navigated) where rows is a list of
         [date, matchid, series, name, state, location] (empty list for a
         skipped/cancelled match, None for a non-match row).
+
+        `navigated` says whether the detail page actually replaced the
+        list - i.e. whether "Visa" was clicked. Only then does the caller
+        have to rebuild the list; every pre-click early return (date
+        filter, unparseable row, missing header) leaves the DOM intact and
+        costs the walk nothing.
         """
         cells = row.locator("td")
         if cells.count() != 9:
-            return (None, "")
+            return (None, False)
 
         # column layout: DATUM, TID, MATCHID, LAG, PLATS, RESULTAT, ...
         location = cells.nth(5).inner_text().strip()
 
         matchid_txt = cells.nth(3).inner_text().strip()
         if not matchid_txt.isdigit():
-            return (None, "")
+            return (None, False)
         matchid = int(matchid_txt)
         if row.get_by_role("button", name="Visa").count() == 0:
-            return (None, "")
+            return (None, False)
 
         if self.curr_month_year is None:
             log.warning("match %s appears before any month header; skipping", matchid)
             self.run_flags.append("month_header_missing")
-            return (None, "")
+            return (None, False)
 
         date_txt = cells.nth(1).inner_text().strip().rstrip("!").rstrip()
         try:
@@ -950,23 +964,29 @@ class SportadminGamesScraper:
         except ValueError:
             log.warning("match %s: unparseable date %r; skipping", matchid, date_txt)
             self.run_flags.append("date_unparsed")
-            return (None, "")
+            return (None, False)
         date = d.replace(year=self.curr_month_year.year,
                          month=self.curr_month_year.month)
 
         # Per-row date filter — skip out-of-range rows but keep scanning the
         # series (matches are not guaranteed chronological after filtering).
+        # Deliberately BEFORE the "Visa" click below: a filtered-out row
+        # costs only these DOM reads, and (since navigated=False) doesn't
+        # cost the caller a list rebuild either. That's what makes the
+        # incremental/past-only scrape window cheap rather than cosmetic.
         if self.start_date and date < self.start_date:
-            return ([], "")
+            return ([], False)
         if self.end_date and date > self.end_date:
-            return ([], "")
+            return ([], False)
 
         try:
             row.get_by_role("button", name="Visa").click(timeout=20000)
         except PlaywrightTimeoutError:
             log.error("match %s: 'Visa' click timed out; skipping", matchid)
             self.run_flags.append("visa_click_timeout")
-            return ([], "")
+            # Conservatively "navigated": a timed-out click may still have
+            # partly transitioned, so the caller must rebuild the list.
+            return ([], True)
         frame = self.page.wait_for_selector("#vpframe_1").content_frame()
         if log.isEnabledFor(logging.DEBUG):
             try:
@@ -985,7 +1005,7 @@ class SportadminGamesScraper:
         except PlaywrightTimeoutError:
             log.error("match %s: attendance table never appeared; skipping", matchid)
             self.run_flags.append("attendance_table_missing")
-            return ([], "")
+            return ([], True)
 
         struken = False
         try:
@@ -1009,7 +1029,7 @@ class SportadminGamesScraper:
                 record["assertions"] = [r.as_dict() for r in sa_checks.check_match(record)]
                 record["result"] = "pass"
                 self.verify_records.append(record)
-            return ([], "")
+            return ([], True)
 
         debug = log.isEnabledFor(logging.DEBUG)
         match_rows = []
@@ -1059,7 +1079,7 @@ class SportadminGamesScraper:
                 if not r.ok:
                     log.warning("match %s FAIL %s: %s", matchid, r.id, r.detail)
 
-        return (match_rows, "")
+        return (match_rows, True)
 
     def collect(self, email, password, start_date, end_date, series_pattern,
                 year_label=None, run_idx=1, max_matches=0):
@@ -1070,6 +1090,7 @@ class SportadminGamesScraper:
         self.run_idx = run_idx
         self.max_matches = max_matches
         self._match_n = 0
+        self._page_rebuilds = 0
         self.run_flags = []
         # reset per-run navigation state
         self.curr_month_year = None
@@ -1123,15 +1144,27 @@ class SportadminGamesScraper:
                     log.debug("non-month single-cell row %r", txt)
                 continue
             elif cell_count == 9:
-                d, _ = self.parse_single_match(row)
+                d, navigated = self.parse_single_match(row)
                 if d is not None:
                     data.extend(d)
+                if navigated:
+                    # Counts matches actually opened, not rows merely
+                    # scanned - with a past-only/incremental window most
+                    # rows are skipped pre-click, and --max-matches is
+                    # meant to bound real work.
                     self._match_n += 1
                     if self.max_matches and self._match_n >= self.max_matches:
                         log.info("stopping after --max-matches=%d", self.max_matches)
                         break
-                # Match detail navigation replaced the list; rebuild it.
-                rows = self.load_matches_page(series_pattern)
+                # Rebuild the list only when the detail page actually
+                # replaced it, or when this series' rows are exhausted -
+                # load_matches_page() is also where the series-advance
+                # state machine lives (row_idx >= row_count -> next
+                # series), so skipping the final rows of a series without
+                # rebuilding would run row_idx past the overrun guard
+                # instead of moving on.
+                if navigated or self.row_idx >= self.row_count:
+                    rows = self.load_matches_page(series_pattern)
                 stuck_guard = 0
                 continue
             else:
@@ -1141,8 +1174,10 @@ class SportadminGamesScraper:
                     self.run_flags.append("unrecognised_rows")
                     break
 
-        log.info("run %d: %d rows harvested; run flags: %s",
-                 self.run_idx, len(data), self.run_flags or "none")
+        log.info("run %d: %d rows harvested from %d match(es) opened, "
+                 "%d list rebuild(s); run flags: %s",
+                 self.run_idx, len(data), self._match_n, self._page_rebuilds,
+                 self.run_flags or "none")
         return data
 
     def _wait_kallelser_table_stable(self, fl, min_stable=3, timeout_s=10):
@@ -1198,6 +1233,10 @@ class SportadminGamesScraper:
         count is likewise recomputed fresh every call rather than cached,
         so a reversion is corrected immediately instead of compounding.
         """
+        # Counted so a run can report list rebuilds vs. activities actually
+        # opened - this is the flakiest call in the scraper, so the whole
+        # point of the past-only/incremental window is to cut this number.
+        self._page_rebuilds += 1
         # This entry sequence occasionally times out under load (confirmed
         # live: neither the table nor the "tomt" placeholder appears within
         # 20s) - a handful of retries here is cheap next to losing an
@@ -1420,15 +1459,22 @@ class SportadminGamesScraper:
         """Open one training activity from the Kallelser list and harvest
         the 'Kommer'/'Kommer ej' attendance tabs.
 
-        Returns (rows, "") where rows is a list of
+        Returns (rows, navigated) where rows is a list of
         [date, activity_id, activity_name, name, state, location, excused,
         comment] (empty list for a skipped/out-of-range activity, None for
         a non-activity row such as a month header). "excused" is always
         written blank here - see the comment at its append site below.
+
+        `navigated` says whether "Visa" was clicked, replacing the list
+        with the detail page. It matters a lot here: the caller's rebuild
+        is load_trainings_page(), the flakiest operation in this scraper
+        (converging filter-retry loop, Grupp re-selection, page-size fix,
+        hard-reload retries), so a pre-click skip that avoids it is the
+        single biggest saving available on a large extraction.
         """
         cells = row.locator("td")
         if cells.count() != 9:
-            return (None, "")
+            return (None, False)
 
         # column layout (confirmed live against Kallelser's Blazor grid):
         # DATUM, TID, AKTIVITET, PLATS, SCHEMALAGD, KOMMER, KOMMER EJ,
@@ -1440,7 +1486,7 @@ class SportadminGamesScraper:
         location = cells.nth(3).inner_text().strip()
 
         if row.get_by_role("button", name="Visa").count() == 0:
-            return (None, "")
+            return (None, False)
 
         if self.expected_activity_name and activity_name != self.expected_activity_name:
             # Verified live: type "Träning" is NOT always 1:1 with name
@@ -1453,13 +1499,13 @@ class SportadminGamesScraper:
             log.warning("skipping activity named %r (type %r, expected name %r)",
                         activity_name, self.activity_type, self.expected_activity_name)
             self.run_flags.append("activity_type_name_mismatch")
-            return ([], "")
+            return ([], False)
 
         if self.curr_month_year is None:
             log.warning("training activity %r appears before any month header; skipping",
                         activity_name)
             self.run_flags.append("month_header_missing")
-            return (None, "")
+            return (None, False)
 
         date_txt = cells.nth(0).inner_text().strip().rstrip("!").rstrip()
         # "20 - sön" -> the day number; month/year come from the last header.
@@ -1472,7 +1518,7 @@ class SportadminGamesScraper:
             log.warning("training activity %r: unparseable date %r; skipping",
                         activity_name, date_txt)
             self.run_flags.append("date_unparsed")
-            return (None, "")
+            return (None, False)
 
         # Order-independent sanity check, confirmed necessary live: a stale
         # curr_month_year (from a page-navigation edge case that skipped
@@ -1493,19 +1539,25 @@ class SportadminGamesScraper:
                           "misattribution suspected; skipping",
                           activity_name, date_txt, weekday_part, date.date())
                 self.run_flags.append("weekday_mismatch_suspected")
-                return ([], "")
+                return ([], False)
 
+        # Both filters sit BEFORE the "Visa" click on purpose - see the
+        # docstring: an out-of-range row costs a few DOM reads and no list
+        # rebuild, which is what makes a past-only/incremental window
+        # actually cheap instead of just discarding work already paid for.
         if self.start_date and date < self.start_date:
-            return ([], "")
+            return ([], False)
         if self.end_date and date > self.end_date:
-            return ([], "")
+            return ([], False)
 
         try:
             row.get_by_role("button", name="Visa").click(timeout=20000)
         except PlaywrightTimeoutError:
             log.error("training %r: 'Visa' click timed out; skipping", activity_name)
             self.run_flags.append("visa_click_timeout")
-            return ([], "")
+            # Conservatively "navigated" - a timed-out click may have partly
+            # transitioned, so the list must be rebuilt.
+            return ([], True)
 
         frame = self.page.wait_for_selector("#vpframe_1").content_frame()
         self.wait_for_blazor_idle(frame)
@@ -1515,7 +1567,7 @@ class SportadminGamesScraper:
         except PlaywrightTimeoutError:
             log.error("training %r: attendance table never appeared; skipping", activity_name)
             self.run_flags.append("attendance_table_missing")
-            return ([], "")
+            return ([], True)
 
         # Kallelser only exposes the activity id in the detail page's URL
         # (activityId=NNNN), unlike a match's visible matchid cell.
@@ -1587,7 +1639,7 @@ class SportadminGamesScraper:
         log.info("training %s %s %-10s parsed=%s",
                  activity_id, date.date(), activity_name, list(parsed.values()))
 
-        return (training_rows, "")
+        return (training_rows, True)
 
     def collect_trainings(self, email, password, start_date, end_date,
                            activity_type, activity_name=None, year=None,
@@ -1603,6 +1655,7 @@ class SportadminGamesScraper:
         self.expected_activity_name = activity_name
         self.training_year = year
         self._match_n = 0
+        self._page_rebuilds = 0
         self.run_flags = []
         self.curr_month_year = None
         self.row_count = 0
@@ -1634,8 +1687,10 @@ class SportadminGamesScraper:
             self.run_flags.append("walk_aborted_by_exception")
             data = self._training_data
 
-        log.info("run %d: %d training rows harvested; run flags: %s",
-                 self.run_idx, len(data), self.run_flags or "none")
+        log.info("run %d: %d training rows harvested from %d activity(ies) "
+                 "opened, %d list rebuild(s); run flags: %s",
+                 self.run_idx, len(data), self._match_n, self._page_rebuilds,
+                 self.run_flags or "none")
         return data
 
     def _walk_training_rows(self, rows, activity_type, stuck_guard, no_progress_refreshes):
@@ -1718,7 +1773,7 @@ class SportadminGamesScraper:
                 continue
             self._seen_training_rows.add(fingerprint)
 
-            d, _ = self.parse_single_training(row)
+            d, navigated = self.parse_single_training(row)
             if d:
                 # A stale curr_month_year surviving a hard reload used to be
                 # able to misattribute an activity to the wrong month (e.g.
@@ -1747,13 +1802,22 @@ class SportadminGamesScraper:
 
             if d:
                 self._training_data.extend(d)
+            if navigated:
+                # Counts activities actually opened, not rows merely
+                # scanned (see the matches walk for the same reasoning).
                 self._match_n += 1
                 no_progress_refreshes = 0
                 if self.max_matches and self._match_n >= self.max_matches:
                     log.info("stopping after --max-matches=%d", self.max_matches)
                     break
-            # Activity detail navigation replaced the list; rebuild it.
-            rows = self.load_trainings_page(activity_type)
+            # Rebuild only when the detail page actually replaced the list.
+            # load_trainings_page() is the flakiest call in this scraper, so
+            # a pre-click skip (date window, activity-name mismatch,
+            # weekday reject) deliberately avoids it - the row_idx >=
+            # row_count refresh path at the top of this loop still handles
+            # page advance when the scan simply runs off the end.
+            if navigated:
+                rows = self.load_trainings_page(activity_type)
             stuck_guard = 0
 
         return self._training_data
@@ -1768,6 +1832,45 @@ def _write_jsonl(path, records):
         for rec in records:
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
     log.info("wrote %d verify records -> %s", len(records), path)
+
+
+RESCRAPE_BUFFER_DAYS = 14
+
+# Run flags meaning a walk ended before covering its whole range.
+INCOMPLETE_RUN_FLAGS = ("walk_aborted_by_exception", "row_walk_overrun",
+                        "unrecognised_rows")
+
+
+def _scrape_window(conn, scope, today, force):
+    """(start_date, end_date) for one scrape in config-driven batch mode.
+
+    end_date is always `today`: future events are never wanted, and the
+    per-row date check in parse_single_match()/parse_single_training() runs
+    before the "Visa" click, so a future row costs a few DOM reads and no
+    list rebuild.
+
+    start_date is RESCRAPE_BUFFER_DAYS before the date this scope was last
+    scanned through, so recently-scraped rows get re-verified every run
+    (late RSVP changes, corrections) while the settled bulk of a season is
+    skipped without ever being opened. None (no lower bound - scan
+    everything up to today) when `force` is set, or when the scope has
+    never been scanned, which is the first-run bootstrap.
+
+    The window comes from the recorded scanned-through watermark, not from
+    MAX(date) over the rows: see sportadmin_db.SCHEMA's scrape_state
+    comment for why inferring it from the data is unsound.
+
+    The tab's `weeks` range is deliberately NOT used as a scrape bound - it
+    stays an analyzer-side concern, so a match or session falling outside
+    the configured weeks (a reschedule into a break, off-season training)
+    is still captured exactly as it is today."""
+    if force:
+        return None, today
+    scanned_through = sportadmin_db.get_scanned_through(conn, scope)
+    if scanned_through is None:
+        return None, today
+    start = datetime.fromisoformat(scanned_through) - timedelta(days=RESCRAPE_BUFFER_DAYS)
+    return start, today
 
 
 def _scrape_and_write(sp, conn, db_path, email, password, trainings,
@@ -1823,7 +1926,20 @@ def _scrape_and_write(sp, conn, db_path, email, password, trainings,
         conn.commit()
         log.info("wrote %d rows -> %s", n, db_path)
 
-    return exit_delta
+    # Did this scrape actually cover its whole window? Only then may the
+    # caller advance the scanned-through watermark - a walk that aborted
+    # early, or was cut short by --max-matches, left part of its range
+    # unvisited, and moving the watermark past it would skip that part
+    # forever.
+    truncated = bool(max_matches) and sp._match_n >= max_matches
+    aborted = any(f in sp.run_flags for f in INCOMPLETE_RUN_FLAGS)
+    complete = not (truncated or aborted)
+    if not complete:
+        log.warning("scrape did not cover its whole window (%s) - leaving the "
+                    "scanned-through watermark where it was",
+                    "--max-matches reached" if truncated else f"flags: {sp.run_flags}")
+
+    return exit_delta, complete
 
 
 if __name__ == "__main__":
@@ -1875,8 +1991,15 @@ if __name__ == "__main__":
                          "unset, with --series-pattern/--year/--start-date/--end-date "
                          "appended - this is the one remaining file-based output, "
                          "a QA artifact for the scrape itself, not scraped data)")
+    ap.add_argument("--force", action="store_true",
+                    help="Config-driven batch mode only: ignore the incremental "
+                         "cursor and re-scan everything up to today, instead of "
+                         "just the trailing re-verification window. Still never "
+                         "scrapes future events.")
     ap.add_argument("--max-matches", type=int, default=0,
-                    help="Stop after N matches (tuning aid; 0 = all)")
+                    help="Stop after N matches/activities actually opened "
+                         "(tuning aid; 0 = all). Rows skipped before their "
+                         "detail page is opened don't count toward it.")
     ap.add_argument("--debug", action="store_true", help="Verbose logging")
     args = ap.parse_args()
 
@@ -1954,29 +2077,64 @@ if __name__ == "__main__":
         sp = SportadminGamesScraper(playwright, verify=args.verify)
         try:
             if batch_mode:
+                today = datetime.combine(datetime.now().date(), datetime.min.time())
+
+                def window(scope):
+                    """Computed incremental/past-only window, with an
+                    explicitly given --start-date/--end-date taking
+                    precedence (they'd otherwise be silently ignored in
+                    batch mode)."""
+                    win_start, win_end = _scrape_window(
+                        conn, scope, today, args.force)
+                    return (start_date or win_start, end_date or win_end)
+
                 for tab in tabs:
-                    log.info("=== matches: %s %d ===", tab["season"], tab["year"])
-                    exit_code = exit_code or _scrape_and_write(
+                    scope = sportadmin_db.scrape_scope(
+                        "matches", tab["year"], tab["season"])
+                    win_start, win_end = window(scope)
+                    log.info("=== matches: %s %d (%s..%s) ===",
+                             tab["season"], tab["year"],
+                             win_start.date() if win_start else "start",
+                             win_end.date())
+                    delta, complete = _scrape_and_write(
                         sp, conn, db_path, email, password, trainings=False,
                         series_pattern=tab["series_pattern"], year=str(tab["year"]),
-                        start_date=None, end_date=None,
+                        start_date=win_start, end_date=win_end,
                         activity_type=args.activity_type, activity_name=args.activity_name,
                         runs=runs, max_matches=args.max_matches)
+                    exit_code = exit_code or delta
+                    if complete:
+                        sportadmin_db.set_scanned_through(
+                            conn, scope, win_end.date().isoformat())
+                        conn.commit()
                 for year in distinct_years(tabs):
-                    log.info("=== training: %d ===", year)
-                    exit_code = exit_code or _scrape_and_write(
+                    scope = sportadmin_db.scrape_scope("training", year)
+                    win_start, win_end = window(scope)
+                    log.info("=== training: %d (%s..%s) ===", year,
+                             win_start.date() if win_start else "start",
+                             win_end.date())
+                    delta, complete = _scrape_and_write(
                         sp, conn, db_path, email, password, trainings=True,
                         series_pattern=None, year=str(year),
-                        start_date=None, end_date=None,
+                        start_date=win_start, end_date=win_end,
                         activity_type=args.activity_type, activity_name=args.activity_name,
                         runs=runs, max_matches=args.max_matches)
+                    exit_code = exit_code or delta
+                    if complete:
+                        sportadmin_db.set_scanned_through(
+                            conn, scope, win_end.date().isoformat())
+                        conn.commit()
             else:
-                exit_code = exit_code or _scrape_and_write(
+                # Explicit-flags mode is a one-off scrape of whatever the
+                # user asked for, so it deliberately neither reads nor
+                # advances the scanned-through watermark.
+                delta, _ = _scrape_and_write(
                     sp, conn, db_path, email, password, trainings=args.trainings,
                     series_pattern=args.series_pattern, year=args.year,
                     start_date=start_date, end_date=end_date,
                     activity_type=args.activity_type, activity_name=args.activity_name,
                     runs=runs, max_matches=args.max_matches)
+                exit_code = exit_code or delta
         except PlaywrightTimeoutError as e:
             log.error("PlaywrightTimeoutError: %s", e)
             traceback.print_exc()
