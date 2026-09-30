@@ -102,6 +102,20 @@ def detect_row_season(series_name):
     return None
 
 
+def pending_classification_counts(conn):
+    """(no_reason, needs_judgment): "Kommer ej" training rows still
+    unclassified, split by whether classifying them needs a judgment call.
+    Scraping never fills `excused` in, so this is what's left for
+    classify_absences.py afterwards."""
+    no_reason = conn.execute(
+        "SELECT COUNT(*) FROM training WHERE state='Kommer ej' AND excused='' "
+        "AND (comment IS NULL OR TRIM(comment)='')").fetchone()[0]
+    needs_judgment = conn.execute(
+        "SELECT COUNT(*) FROM training WHERE state='Kommer ej' AND excused='' "
+        "AND TRIM(comment)<>''").fetchone()[0]
+    return no_reason, needs_judgment
+
+
 def scrape_scope(kind, year, season=None):
     """Stable key for one scrape scope: 'matches:vår:2026' (per tab) or
     'training:2026' (per calendar year, matching Kallelser's Grupp

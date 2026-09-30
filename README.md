@@ -247,6 +247,14 @@ marks every such row `not` (a `Kommer ej` with nothing said in its
 defense is treated as not excused). Only touches rows still blank, so
 it's likewise safe to re-run.
 
+**Scraping never classifies anything** — it writes every `Kommer ej` row's
+`excused` blank. A scrape that harvested training rows therefore ends by
+reporting what's still unclassified, split into the deterministic half
+(no comment) and the half needing a judgment call, with the command for
+each. It deliberately doesn't write classifications itself. `CLAUDE.md`
+records the follow-up as a required step so a scrape isn't treated as
+finished while rows are pending.
+
 `excused == "ok"` rows are what the analyzer's "Registrerad närvaro +
 anmäld Kommer ej" attendance curve credits as attendance on top of actual
 Närvaro presence — see below.

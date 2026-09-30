@@ -1841,6 +1841,27 @@ INCOMPLETE_RUN_FLAGS = ("walk_aborted_by_exception", "row_walk_overrun",
                         "unrecognised_rows")
 
 
+def _report_pending_classification(conn, db_path):
+    """Scraping never fills in `excused`, so a run that harvested training
+    rows generally leaves classification work behind. Report it loudly
+    rather than writing anything here - the scraper's job is producing
+    data, and half of this needs a judgment call no script can make."""
+    no_reason, needs_judgment = sportadmin_db.pending_classification_counts(conn)
+    if not (no_reason or needs_judgment):
+        log.info("no unclassified 'Kommer ej' rows left")
+        return
+    log.warning("%d unclassified 'Kommer ej' row(s) remain - scraping does NOT "
+                "classify them:", no_reason + needs_judgment)
+    if no_reason:
+        log.warning("  %d with no reason given (deterministic, no judgment "
+                    "needed): pipenv run python3 classify_absences.py "
+                    "no-reason %s", no_reason, db_path)
+    if needs_judgment:
+        log.warning("  %d with a comment, each needing a judgment call: "
+                    "pipenv run python3 classify_absences.py export %s "
+                    "comments.json", needs_judgment, db_path)
+
+
 def _scrape_window(conn, scope, today, force):
     """(start_date, end_date) for one scrape in config-driven batch mode.
 
@@ -2141,6 +2162,10 @@ if __name__ == "__main__":
             exit_code = 1
         finally:
             sp.close()
+
+        # Only relevant when this run could have added training rows.
+        if batch_mode or args.trainings:
+            _report_pending_classification(conn, db_path)
 
         conn.close()
 
