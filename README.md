@@ -382,8 +382,8 @@ three curves are shown instead of one:
 The console report's sparkline/percentage columns show whichever curves
 are available (blue always; green/red only alongside loaded Närvaro
 data), sorted by the most complete curve's latest value (red if present,
-else blue) descending. The HTML page mirrors this with a legend (green,
-then red, then blue, stacked vertically) and up to three lines — blue,
+else blue) descending. The HTML page mirrors this with a legend (red,
+then green, then blue, stacked vertically) and up to three lines — blue,
 then green, then red layered on top — name left / chart center / latest
 value (same "most complete curve" choice) right, with a gap in any line
 wherever a week had no data rather than interpolating across it.
