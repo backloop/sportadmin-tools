@@ -257,23 +257,6 @@
     .workspace { grid-template-columns: 1fr; }
   }
 
-  /* Phones: reclaim the side gutters (56px of a 390px screen), tighten
-     the vertical rhythm, and give the graph's node labels back some size
-     - the portrait viewBox below still scales down a long way. */
-  @media (max-width: 600px) {
-    .page { padding: 20px 14px 40px; gap: 20px; }
-    .card-grid { gap: 14px; }
-    .dist-section { padding: 14px 14px 16px; }
-    .dist-table-wrap { margin: 0 -14px -16px; padding: 0 14px 16px; }
-    .node text { font-size: 12px; }
-    /* Say explicitly that vertical panning belongs to the page, matching
-       the one-finger-scrolls zoom filter in script. */
-    .graph-frame svg { touch-action: pan-y; }
-    input[type="search"] { width: 100%; }
-    .control-group { flex: 1 1 auto; }
-    .legend { margin-left: 0; }
-  }
-
   .graph-frame {
     background: var(--surface-sunken);
     border: 1px solid var(--border);
@@ -513,6 +496,30 @@
   }
   table.roster td.num { font-family: "IBM Plex Mono", monospace; font-variant-numeric: tabular-nums; }
   table.roster tr:hover td { background: var(--surface-sunken); }
+
+  /* ---- phones ----------------------------------------------------- */
+  /* Last in the sheet on purpose: these override component rules of equal
+     specificity (.dist-section, .dist-table-wrap, table.dist-table td),
+     so anything placed above those definitions silently loses. */
+  @media (max-width: 600px) {
+    /* Reclaim the side gutters - 56px of a 390px screen - and tighten the
+       vertical rhythm. The wrap's negative margin must stay the mirror of
+       the section's padding, or the table stops bleeding to the card edge. */
+    .page { padding: 20px 14px 40px; gap: 20px; }
+    .card-grid { gap: 14px; }
+    .dist-section { padding: 14px 14px 16px; }
+    .dist-table-wrap { margin: 0 -14px -16px; padding: 0 14px 16px; }
+
+    /* Give the graph's node labels back some size - the portrait viewBox
+       still scales them down a long way. */
+    .node text { font-size: 12px; }
+    /* Say explicitly that vertical panning belongs to the page, matching
+       the one-finger-scrolls zoom filter in script. */
+    .graph-frame svg { touch-action: pan-y; }
+    input[type="search"] { width: 100%; }
+    .control-group { flex: 1 1 auto; }
+    .legend { margin-left: 0; }
+  }
 </style>
 </head>
 <body>
