@@ -385,18 +385,6 @@
   table.dist-table td.player { font-weight: 500; color: var(--ink); }
   table.dist-table tr:last-child td { border-bottom: none; }
   table.dist-table tr:hover td { background: var(--surface-sunken); }
-  /* Keep the name column in place while the rest scrolls sideways -
-     without this, scrolling a wide table right leaves anonymous rows.
-     The background must be opaque (and follow :hover) or the scrolling
-     cells show through it. */
-  table.dist-table thead th:first-child,
-  table.dist-table td.player {
-    position: sticky;
-    left: 0;
-    z-index: 1;
-    background: var(--surface-raised);
-  }
-  table.dist-table tr:hover td.player { background: var(--surface-sunken); }
   .bar-cell-inner { display: flex; align-items: center; gap: 8px; }
   .bar-track { height: 8px; flex: none; display: flex; }
   /* one segment per match ("varje streck är en match"), a 1px gap of the
