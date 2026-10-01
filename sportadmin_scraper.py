@@ -1772,6 +1772,14 @@ class SportadminGamesScraper:
                 stuck_guard = 0
                 continue
             self._seen_training_rows.add(fingerprint)
+            # Reaching a row not seen before IS progress, whether or not
+            # it then gets opened - that's exactly what the refresh guard
+            # above means by "without ever reaching a genuinely new row".
+            # Resetting only on a successful open instead would abort a
+            # walk whose whole window is legitimately skipped (e.g. an
+            # incremental window that no session in this year falls in),
+            # which is a normal, cheap outcome rather than being stuck.
+            no_progress_refreshes = 0
 
             d, navigated = self.parse_single_training(row)
             if d:
@@ -1806,7 +1814,6 @@ class SportadminGamesScraper:
                 # Counts activities actually opened, not rows merely
                 # scanned (see the matches walk for the same reasoning).
                 self._match_n += 1
-                no_progress_refreshes = 0
                 if self.max_matches and self._match_n >= self.max_matches:
                     log.info("stopping after --max-matches=%d", self.max_matches)
                     break
