@@ -370,6 +370,10 @@
     font-weight: 600;
   }
   table.dist-table td.player { font-weight: 500; color: var(--ink); }
+  /* Each name cell holds both spellings; CSS picks one so a resize across
+     the phone breakpoint switches correctly, and find-in-page still
+     matches the full name either way. */
+  .name-short { display: none; }
   table.dist-table tr:last-child td { border-bottom: none; }
   table.dist-table tr:hover td { background: var(--surface-sunken); }
   .bar-cell-inner { display: flex; align-items: center; gap: 8px; }
@@ -516,12 +520,26 @@
     .dist-section { padding: 14px 14px 16px; }
     .dist-table-wrap { margin: 0 -14px -16px; padding: 0 14px 16px; }
 
-    /* The name column is the widest thing in every card table: nowrap plus
-       the longest full name made it 241px of a 360px wrapper - two thirds
-       of the width - which is what pushed the bars off screen. Wrapping it
-       costs a line or two of row height and buys back ~140px. */
+    /* "Nikodemus Osterkamp Söderström" nowrap set a 241px column on a
+       360px screen - two thirds of the width. Show "Nikodemus S." instead
+       (see shortName in script): it fits the 100-197px the data columns
+       leave over, and keeps rows one line tall, where wrapping the full
+       name cost 15-30px on each of ~40 rows.
+
+       The cap and the fade are insurance for a name longer than any in
+       the roster today. The mask is on the cell box, so when the text
+       stops short of the fade zone - the normal case - nothing shows;
+       it only appears when a name really does overrun. */
     table.dist-table th:first-child,
-    table.dist-table td.player { white-space: normal; max-width: 13ch; }
+    table.dist-table td.player {
+      white-space: nowrap;
+      max-width: 110px;
+      overflow: hidden;
+      -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+      mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+    }
+    .name-full { display: none; }
+    .name-short { display: inline; }
     /* 14px of side padding spends 112px of a 390px screen across four
        columns; headers wrap rather than set a floor of their own. */
     table.dist-table th, table.dist-table td { padding: 5px 7px; }
@@ -728,6 +746,41 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
   // a px width computed once at load would leave the stripes out of step.
   function units(n) { return `calc(${n} * var(--bar-unit))`; }
 
+  // Phones don't have room for a full name on one line, and wrapping it
+  // cost roughly 15-30px of height on every one of ~40 rows. Abbreviating
+  // the surname to an initial fits the column with room to spare.
+  //
+  // First name alone would NOT do: there are two Antons, two Benjamins,
+  // two Noahs and two Viktors in the roster, and these tables exist to
+  // compare players row by row. "Förnamn E." is unique for all 53.
+  //
+  // Both forms go into the DOM and CSS picks one, rather than JS choosing
+  // at load - same reasoning as --bar-unit above, so a rotation across the
+  // breakpoint shows the right one instead of a stale choice. It also
+  // keeps the full name findable by the browser's find-in-page.
+  const NAME_PARTICLES = new Set(['von', 'van', 'de', 'af', 'du', 'la']);
+  function shortName(full) {
+    const parts = full.trim().split(/\s+/);
+    if (parts.length < 2) return full;
+    // initial of the last real surname token: "Bastian von scheele" reads
+    // as "Bastian S.", not "Bastian v."
+    const surnames = parts.slice(1).filter(p => !NAME_PARTICLES.has(p.toLowerCase()));
+    const last = (surnames.length ? surnames : parts.slice(1)).pop();
+    return `${parts[0]} ${last[0].toUpperCase()}.`;
+  }
+
+  function fillNameCell(td, full) {
+    td.className = 'player';
+    td.title = full;
+    const long = document.createElement('span');
+    long.className = 'name-full';
+    long.textContent = full;
+    const short = document.createElement('span');
+    short.className = 'name-short';
+    short.textContent = shortName(full);
+    td.append(long, short);
+  }
+
   function renderDistTable(tableEl, tableData) {
     const { series_columns, rows } = tableData;
     function cellTotal(r, s) {
@@ -747,8 +800,7 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
     rows.forEach(r => {
       const tr = document.createElement('tr');
       const tdName = document.createElement('td');
-      tdName.className = 'player';
-      tdName.textContent = r.player;
+      fillNameCell(tdName, r.player);
       tr.appendChild(tdName);
       series_columns.forEach(s => {
         const c = r.counts[s] || { home: 0, away: 0 };
@@ -781,8 +833,7 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
     NETWORK_DATA.multiples_table.forEach(r => {
       const tr = document.createElement('tr');
       const tdName = document.createElement('td');
-      tdName.className = 'player';
-      tdName.textContent = r.player;
+      fillNameCell(tdName, r.player);
       const tdCount = document.createElement('td');
       tdCount.className = 'bar-count';
       tdCount.textContent = r.count;
@@ -858,8 +909,7 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
     trend.rows.forEach(r => {
       const tr = document.createElement('tr');
       const tdName = document.createElement('td');
-      tdName.className = 'player';
-      tdName.textContent = r.player;
+      fillNameCell(tdName, r.player);
 
       const tdChart = document.createElement('td');
       const svg = document.createElementNS(svgNS, 'svg');
