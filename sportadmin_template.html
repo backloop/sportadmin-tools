@@ -1,3 +1,8 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__PAGE_TITLE__</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -63,12 +68,28 @@
     -webkit-font-smoothing: antialiased;
   }
   .page {
-    max-width: 1180px;
+    max-width: 1500px;
     margin: 0 auto;
     padding: 40px 28px 64px;
     display: flex;
     flex-direction: column;
     gap: 28px;
+  }
+
+  /* Each table is a card; cards fill across a row before wrapping
+     (grid-auto-flow: row, the default) and auto-fit collapses them to a
+     single column on a narrow screen without needing its own rule. */
+  .card-grid {
+    display: grid;
+    /* Floor sized so the cap yields two ~710px columns: these tables want
+       620-660px, and a smaller floor (460px) fits three columns that then
+       scroll sideways inside every card for no reason. min() on the
+       floor, not a bare length, or the track keeps that minimum on a
+       narrow screen and the page overflows sideways (measured: 84px of
+       overflow at 390px wide). */
+    grid-template-columns: repeat(auto-fit, minmax(min(620px, 100%), 1fr));
+    gap: 20px;
+    align-items: start;
   }
 
   .eyebrow {
@@ -228,12 +249,29 @@
 
   .workspace {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 300px;
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 360px);
     gap: 16px;
     align-items: start;
   }
   @media (max-width: 820px) {
     .workspace { grid-template-columns: 1fr; }
+  }
+
+  /* Phones: reclaim the side gutters (56px of a 390px screen), tighten
+     the vertical rhythm, and give the graph's node labels back some size
+     - the portrait viewBox below still scales down a long way. */
+  @media (max-width: 600px) {
+    .page { padding: 20px 14px 40px; gap: 20px; }
+    .card-grid { gap: 14px; }
+    .dist-section { padding: 14px 14px 16px; }
+    .dist-table-wrap { margin: 0 -14px -16px; padding: 0 14px 16px; }
+    .node text { font-size: 12px; }
+    /* Say explicitly that vertical panning belongs to the page, matching
+       the one-finger-scrolls zoom filter in script. */
+    .graph-frame svg { touch-action: pan-y; }
+    input[type="search"] { width: 100%; }
+    .control-group { flex: 1 1 auto; }
+    .legend { margin-left: 0; }
   }
 
   .graph-frame {
@@ -311,12 +349,24 @@
   .series-bar-fill { height: 100%; border-radius: 4px; background: var(--focus); }
   .series-bar-row .s-count { font-family: "IBM Plex Mono", monospace; font-size: 12px; text-align: right; color: var(--ink-secondary); }
 
-  .dist-section { display: flex; flex-direction: column; gap: 10px; }
-  .dist-table-wrap {
-    overflow-x: auto;
+  /* The section IS the card - the raised surface, border and radius used
+     to sit on .dist-table-wrap, which would double-frame it in here. */
+  .dist-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
     background: var(--surface-raised);
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: 12px;
+    padding: 18px 20px 20px;
+    min-width: 0;
+  }
+  .dist-table-wrap {
+    overflow-x: auto;
+    /* Bleed to the card's edges so a sideways-scrolling table doesn't
+       look inset within its own card. */
+    margin: 0 -20px -20px;
+    padding: 0 20px 20px;
   }
   table.dist-table { border-collapse: collapse; width: 100%; font-size: 13px; }
   table.dist-table th, table.dist-table td {
@@ -335,6 +385,18 @@
   table.dist-table td.player { font-weight: 500; color: var(--ink); }
   table.dist-table tr:last-child td { border-bottom: none; }
   table.dist-table tr:hover td { background: var(--surface-sunken); }
+  /* Keep the name column in place while the rest scrolls sideways -
+     without this, scrolling a wide table right leaves anonymous rows.
+     The background must be opaque (and follow :hover) or the scrolling
+     cells show through it. */
+  table.dist-table thead th:first-child,
+  table.dist-table td.player {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--surface-raised);
+  }
+  table.dist-table tr:hover td.player { background: var(--surface-sunken); }
   .bar-cell-inner { display: flex; align-items: center; gap: 8px; }
   .bar-track { height: 8px; flex: none; display: flex; }
   /* one segment per match ("varje streck är en match"), a 1px gap of the
@@ -464,8 +526,11 @@
   table.roster td.num { font-family: "IBM Plex Mono", monospace; font-variant-numeric: tabular-nums; }
   table.roster tr:hover td { background: var(--surface-sunken); }
 </style>
+</head>
+<body>
 
 <div class="page">
+  <div class="card-grid">
   <section class="dist-section">
     <div class="eyebrow">Säsongsöversikt</div>
     <h2>Fördelning av spelade matcher per serie</h2>
@@ -535,6 +600,7 @@
       </table>
     </div>
   </section>
+  </div>
 
   <header>
     <div class="eyebrow">Spelmönster · samspelsanalys</div>
@@ -566,7 +632,9 @@
 
   <div class="workspace">
     <div class="graph-frame" id="graphFrame">
-      <svg id="graphSvg" viewBox="0 0 860 600" preserveAspectRatio="xMidYMid meet"></svg>
+      <!-- viewBox is set from the W/H chosen in script (portrait on a
+           phone), so the dimensions live in exactly one place. -->
+      <svg id="graphSvg" preserveAspectRatio="xMidYMid meet"></svg>
       <div class="tooltip" id="tooltip"></div>
     </div>
     <aside class="panel" id="panel">
@@ -891,14 +959,28 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
 
   // ---- graph ----
   const svg = d3.select('#graphSvg');
-  const W = 860, H = 600;
+  // The SVG scales to its container (width:100%; height:auto), so a
+  // landscape box on a ~390px phone renders about 390x272 and shrinks the
+  // 9.5px node labels to roughly 4px. Going portrait there trades page
+  // length for a graph you can actually read. Everything downstream -
+  // forceX/forceY/forceCenter and the cluster anchors - already derives
+  // from W/H, so this is the only place the aspect is decided.
+  const portrait = window.matchMedia('(max-width: 600px)').matches;
+  const W = portrait ? 420 : 860, H = portrait ? 760 : 600;
+  svg.attr('viewBox', `0 0 ${W} ${H}`);
+
   const zoomLayer = svg.append('g');
   const linkLayer = zoomLayer.append('g').attr('class', 'links');
   const nodeLayer = zoomLayer.append('g').attr('class', 'nodes');
 
-  svg.call(d3.zoom().scaleExtent([0.4, 3.5]).on('zoom', (event) => {
-    zoomLayer.attr('transform', event.transform);
-  }));
+  svg.call(d3.zoom().scaleExtent([0.4, 3.5])
+    // Without this, d3 claims one-finger drags, so a finger landing on
+    // the graph can't scroll the page. One finger scrolls, two pan/zoom;
+    // mouse wheel and drag are unaffected.
+    .filter(event => event.type !== 'touchstart' || event.touches.length > 1)
+    .on('zoom', (event) => {
+      zoomLayer.attr('transform', event.transform);
+    }));
 
   const radius = d3.scaleSqrt().domain([1, d3.max(nodes, d => d.games)]).range([6, 20]);
   const strokeW = d3.scaleLinear().domain([1, maxWeight]).range([1, 5]);
@@ -1283,3 +1365,5 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
   for (let i = 0; i < 300; i++) simulation.tick();
 })();
 </script>
+</body>
+</html>

@@ -61,7 +61,8 @@ def build_index(out_dir):
         t["active"] = i == 0
 
     tab_buttons = "\n".join(
-        f'      <button class="tab{" active" if t["active"] else ""}" '
+        f'      <button class="tab{" active" if t["active"] else ""}" role="tab" '
+        f'aria-selected="{"true" if t["active"] else "false"}" '
         f'data-src="{html.escape(t["filename"])}">{html.escape(t["label"])}</button>'
         for t in tabs
     )
@@ -71,6 +72,7 @@ def build_index(out_dir):
 <html lang="sv">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Spelmönster - alla säsonger</title>
 <style>
   :root {{
@@ -93,7 +95,19 @@ def build_index(out_dir):
     }}
   }}
   * {{ box-sizing: border-box; }}
-  html, body {{ height: 100%; margin: 0; background: var(--bg); font-family: system-ui, sans-serif; }}
+  /* Flex column shell: the tab bar takes what it needs and the iframe
+     takes exactly the rest, so nothing hardcodes the bar's height (it
+     wraps to several rows on a phone). 100dvh rather than 100% so the
+     mobile URL bar showing/hiding doesn't leave the iframe too tall. */
+  html {{ height: 100%; }}
+  body {{
+    margin: 0;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    font-family: system-ui, sans-serif;
+  }}
   #tabbar {{
     display: flex;
     flex-wrap: wrap;
@@ -101,6 +115,7 @@ def build_index(out_dir):
     background: var(--tabbar-bg);
     border-bottom: 1px solid var(--border);
     padding: 6px 6px 0 6px;
+    flex: none;
   }}
   .tab {{
     border: 1px solid var(--border);
@@ -111,6 +126,7 @@ def build_index(out_dir):
     padding: 8px 16px;
     font-size: 14px;
     cursor: pointer;
+    white-space: nowrap;
   }}
   .tab.active {{
     background: var(--tab-active-bg);
@@ -121,25 +137,59 @@ def build_index(out_dir):
   #frame {{
     display: block;
     width: 100%;
-    height: calc(100% - 45px);
+    flex: 1;
+    min-height: 0;
     border: none;
     background: var(--tab-active-bg);
+  }}
+
+  /* Narrow screens: one swipeable row instead of wrapping to three,
+     which would eat a third of a phone screen (and worsens as seasons
+     accumulate). */
+  @media (max-width: 700px) {{
+    #tabbar {{
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scroll-snap-type: x proximity;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }}
+    #tabbar::-webkit-scrollbar {{ display: none; }}
+    .tab {{ scroll-snap-align: center; flex: none; }}
+  }}
+  /* Touch pointers get a proper target instead of ~35px. */
+  @media (hover: none) {{
+    .tab {{ min-height: 44px; padding: 10px 16px; }}
   }}
 </style>
 </head>
 <body>
-  <div id="tabbar">
+  <div id="tabbar" role="tablist" aria-label="Säsonger">
 {tab_buttons}
   </div>
-  <iframe id="frame" src="{first_src}"></iframe>
+  <iframe id="frame" src="{first_src}" title="Spelmönster"></iframe>
   <script>
-    document.getElementById("tabbar").addEventListener("click", (e) => {{
+    const tabbar = document.getElementById("tabbar");
+
+    // On a narrow screen the strip scrolls, so the active tab can sit off
+    // screen - keep it in view both on load and after a switch.
+    const reveal = (btn) => btn.scrollIntoView({{inline: "center", block: "nearest"}});
+
+    tabbar.addEventListener("click", (e) => {{
       const btn = e.target.closest(".tab");
       if (!btn) return;
-      document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+      document.querySelectorAll(".tab").forEach(t => {{
+        t.classList.remove("active");
+        t.setAttribute("aria-selected", "false");
+      }});
       btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
       document.getElementById("frame").src = btn.dataset.src;
+      reveal(btn);
     }});
+
+    const active = tabbar.querySelector(".tab.active");
+    if (active) reveal(active);
   </script>
 </body>
 </html>
