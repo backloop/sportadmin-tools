@@ -136,7 +136,12 @@ uncovered remainder is picked up next time.
 What makes this cheap rather than cosmetic: the per-row date check runs
 *before* the row's detail page is opened, and a row skipped that way
 doesn't cost a list rebuild either (the list is only rebuilt when a detail
-page actually replaced it). Every run logs the ratio - measured live on
+page actually replaced it). When a training walk reaches the end of a
+page it advances Kallelser's paginator *in place* rather than re-entering
+the list, so a window that legitimately skips everything it scans costs
+one page advance per page instead of a full re-entry each time — and,
+more importantly, can get past page 2 at all (a re-entry returns to page
+1, so on a 3+ page list it would otherwise oscillate). Every run logs the ratio - measured live on
 one real tab, the same training walk went from **48 activities opened / 50
 list rebuilds** covering its whole history (~12 min) to **6 opened / 8
 rebuilds** for a three-week incremental window (~1.7 min). Before this

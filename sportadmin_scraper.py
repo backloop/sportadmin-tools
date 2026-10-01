@@ -141,6 +141,9 @@ class SportadminGamesScraper:
         # load_trainings_page) - reported next to the number of
         # matches/activities actually opened.
         self._page_rebuilds = 0
+        # In-place pagination advances (see advance_trainings_page) -
+        # counted apart from rebuilds, which mean full, costly re-entries.
+        self._page_advances = 0
 
         # training-mode (Kallelser) navigation state
         self.trainings_filter_set = False
@@ -1091,6 +1094,7 @@ class SportadminGamesScraper:
         self.max_matches = max_matches
         self._match_n = 0
         self._page_rebuilds = 0
+        self._page_advances = 0
         self.run_flags = []
         # reset per-run navigation state
         self.curr_month_year = None
@@ -1212,6 +1216,79 @@ class SportadminGamesScraper:
             time.sleep(0.2)
         log.warning("Kallelser table row count did not stabilize (last=%s)", prev)
         return prev
+
+    # Sentinel distinguishing "couldn't advance in place, fall back to a
+    # full rebuild" from "advanced" (a locator) and "list exhausted"
+    # (None, which ends the walk).
+    ADVANCE_FAILED = object()
+
+    def _kallelser_page_label(self, fl):
+        """Kallelser's ".fast-page-label" text, which reads like
+        "1-100 av 116" - the current row range plus the grand total. Used
+        as a content oracle: it changes on a real page advance, so it
+        tells a genuine move apart from a click the SPA swallowed."""
+        label = fl.locator(".fast-page-label").first
+        try:
+            return label.inner_text().strip() if label.count() else ""
+        except Exception:
+            return ""
+
+    def advance_trainings_page(self):
+        """Click Kallelser's "next page" on the grid that's already on
+        screen, without re-entering the list.
+
+        load_trainings_page() can't do this: it always starts by clicking
+        the "Kallelser" link, which returns the SPA to page 1, so it can
+        only ever reach page 2. Walking a list of three or more pages used
+        to depend on opening activities to inch forward (each open
+        consuming one unseen row, with the fingerprint dedup skipping the
+        rest). Once a scrape window legitimately skips every row it scans,
+        nothing opens, and that left the walk oscillating page 1<->2 until
+        the no-progress guard aborted it - confirmed live on the 2025
+        Träning list (111 rows, 2 pages, 31 "advancing to next page" log
+        lines, then row_walk_overrun).
+
+        Nothing has navigated away here, so unlike a rebuild there are no
+        reverted filters to repair and no page-1 reset to undo.
+
+        Returns the new rows locator on success, None when the list is
+        genuinely exhausted (next is disabled - ends the walk), or
+        ADVANCE_FAILED if the click didn't take, so the caller can fall
+        back to a full rebuild and its hard-reload recovery."""
+        self._page_advances += 1
+        fl = self.page.frame_locator("#vpframe_1")
+        # Same duplicated-paginator quirk as load_trainings_page: both
+        # ".fast-range" blocks render in the DOM, so scope to the first.
+        next_btn = fl.locator(".fast-range").first.locator("button").nth(1)
+        try:
+            if not next_btn.count():
+                return self.ADVANCE_FAILED
+            if next_btn.get_attribute("disabled") is not None:
+                log.info("training list: last page reached (%d rows)", self.row_count)
+                return None
+            before = self._kallelser_page_label(fl)
+            next_btn.click()
+            self._wait_kallelser_table_stable(fl)
+            after = self._kallelser_page_label(fl)
+        except Exception as e:
+            log.warning("training list: in-place page advance raced (%s); "
+                        "falling back to a full rebuild", e)
+            return self.ADVANCE_FAILED
+
+        row_count = fl.locator("table.idealis-table tbody tr").count()
+        if (before and after == before) or row_count == 0:
+            # Either the SPA swallowed the click or it landed on a
+            # transient empty render - the full rebuild has the
+            # hard-reload recovery for both, so defer to it.
+            log.warning("training list: page advance didn't take "
+                        "(label %r -> %r, %d rows); falling back to a full rebuild",
+                        before, after, row_count)
+            return self.ADVANCE_FAILED
+
+        log.info("training list: advanced in place (%s); %d rows", after, row_count)
+        self.row_idx = 0
+        self.row_count = row_count
+        return fl.locator("table.idealis-table tbody tr")
 
     def load_trainings_page(self, activity_type):
         """Navigate to the 'Kallelser' tab and return the current row
@@ -1656,6 +1733,7 @@ class SportadminGamesScraper:
         self.training_year = year
         self._match_n = 0
         self._page_rebuilds = 0
+        self._page_advances = 0
         self.run_flags = []
         self.curr_month_year = None
         self.row_count = 0
@@ -1688,9 +1766,9 @@ class SportadminGamesScraper:
             data = self._training_data
 
         log.info("run %d: %d training rows harvested from %d activity(ies) "
-                 "opened, %d list rebuild(s); run flags: %s",
+                 "opened, %d list rebuild(s), %d page advance(s); run flags: %s",
                  self.run_idx, len(data), self._match_n, self._page_rebuilds,
-                 self.run_flags or "none")
+                 self._page_advances, self.run_flags or "none")
         return data
 
     def _walk_training_rows(self, rows, activity_type, stuck_guard, no_progress_refreshes):
@@ -1707,7 +1785,16 @@ class SportadminGamesScraper:
                 # page-advance/reload-retry logic already does after a
                 # successful parse - only abort if that keeps happening
                 # without ever reaching a genuinely new row.
-                rows = self.load_trainings_page(activity_type)
+                #
+                # Nothing has navigated away at this point (an open is
+                # followed by its own rebuild below), so the grid is still
+                # on screen and the page can be advanced in place. That
+                # matters beyond cost: a full rebuild returns to page 1,
+                # so on a list of 3+ pages it could never get past page 2
+                # on its own - see advance_trainings_page().
+                rows = self.advance_trainings_page()
+                if rows is self.ADVANCE_FAILED:
+                    rows = self.load_trainings_page(activity_type)
                 no_progress_refreshes += 1
                 if no_progress_refreshes > 60:
                     log.error("60 consecutive page refreshes without reaching "
