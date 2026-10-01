@@ -510,6 +510,18 @@
     .dist-section { padding: 14px 14px 16px; }
     .dist-table-wrap { margin: 0 -14px -16px; padding: 0 14px 16px; }
 
+    /* The name column is the widest thing in every card table: nowrap plus
+       the longest full name made it 241px of a 360px wrapper - two thirds
+       of the width - which is what pushed the bars off screen. Wrapping it
+       costs a line or two of row height and buys back ~140px. */
+    table.dist-table th:first-child,
+    table.dist-table td.player { white-space: normal; max-width: 13ch; }
+    /* 14px of side padding spends 112px of a 390px screen across four
+       columns; headers wrap rather than set a floor of their own. */
+    table.dist-table th, table.dist-table td { padding: 5px 7px; }
+    table.dist-table thead th { white-space: normal; }
+    .bar-count { font-size: 11px; min-width: 1.4em; }
+
     /* Give the graph's node labels back some size - the portrait viewBox
        still scales them down a long way. */
     .node text { font-size: 12px; }
