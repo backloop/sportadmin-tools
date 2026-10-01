@@ -23,6 +23,10 @@
     --group-2: #1baf7a;
     --edge-neutral: #7c8271;
     --home-color: #e34948;
+    /* Width of one match in the distribution bars: a solid block of
+       (--bar-unit - 1px) and a 1px gap. Overridden for phones at the
+       foot of this sheet. */
+    --bar-unit: 12px;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
@@ -371,25 +375,27 @@
   .bar-cell-inner { display: flex; align-items: center; gap: 8px; }
   .bar-track { height: 8px; flex: none; display: flex; }
   /* one segment per match ("varje streck är en match"), a 1px gap of the
-     track's own background between each — the unit width (11px solid +
-     1px gap = 12px period) must match the JS unitPx passed to renderDistTable.
-     Home matches render first (red), then away (blue) - same order as the
-     '|'/'.' characters in the console report. */
+     track's own background between each. --bar-unit is the period and the
+     single source of truth: the gradient below reads it, and so does the
+     JS that sizes each track (it measures the property rather than
+     repeating the number), so the stripes can never drift out of step
+     with the widths. Home matches render first (red), then away (blue) -
+     same order as the '|'/'.' characters in the console report. */
   .bar-fill-home, .bar-fill-away {
     height: 100%;
   }
   .bar-fill-home {
     background-image: repeating-linear-gradient(
       to right,
-      var(--home-color) 0, var(--home-color) 11px,
-      transparent 11px, transparent 12px
+      var(--home-color) 0, var(--home-color) calc(var(--bar-unit) - 1px),
+      transparent calc(var(--bar-unit) - 1px), transparent var(--bar-unit)
     );
   }
   .bar-fill-away {
     background-image: repeating-linear-gradient(
       to right,
-      var(--focus) 0, var(--focus) 11px,
-      transparent 11px, transparent 12px
+      var(--focus) 0, var(--focus) calc(var(--bar-unit) - 1px),
+      transparent calc(var(--bar-unit) - 1px), transparent var(--bar-unit)
     );
   }
   .bar-count {
@@ -521,6 +527,11 @@
     table.dist-table th, table.dist-table td { padding: 5px 7px; }
     table.dist-table thead th { white-space: normal; }
     .bar-count { font-size: 11px; min-width: 1.4em; }
+    /* Each match becomes a 3px hairline rather than an 11px block - the
+       bars are read as relative length anyway, and at 12px a busy season
+       pushed the series columns off a phone screen entirely. */
+    :root { --bar-unit: 4px; }
+    .bar-cell-inner { gap: 5px; }
 
     /* Give the graph's node labels back some size - the portrait viewBox
        still scales them down a long way. */
@@ -711,14 +722,19 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
   })();
 
   // ---- season-overview bar tables (static, independent of the graph below) ----
-  function renderDistTable(tableEl, tableData, unitPx) {
+  // Widths are expressed as a multiple of the CSS --bar-unit rather than in
+  // px, so the stripe gradient and the track are driven by the same value:
+  // crossing the phone breakpoint on a resize restyles both together, where
+  // a px width computed once at load would leave the stripes out of step.
+  function units(n) { return `calc(${n} * var(--bar-unit))`; }
+
+  function renderDistTable(tableEl, tableData) {
     const { series_columns, rows } = tableData;
     function cellTotal(r, s) {
       const c = r.counts[s] || { home: 0, away: 0 };
       return (c.home || 0) + (c.away || 0);
     }
     const maxCount = Math.max(1, ...rows.map(r => Math.max(...series_columns.map(s => cellTotal(r, s)))));
-    const trackWidth = maxCount * unitPx;
 
     const headRow = tableEl.querySelector('thead tr');
     series_columns.forEach(s => {
@@ -740,12 +756,12 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
         const td = document.createElement('td');
         const inner = document.createElement('div'); inner.className = 'bar-cell-inner';
         const track = document.createElement('div'); track.className = 'bar-track';
-        track.style.width = trackWidth + 'px';
+        track.style.width = units(maxCount);
         // home matches first (red), then away (blue) - same order as '|'/'.' in the console report
         const homeFill = document.createElement('div'); homeFill.className = 'bar-fill-home';
-        homeFill.style.width = ((c.home || 0) * unitPx) + 'px';
+        homeFill.style.width = units(c.home || 0);
         const awayFill = document.createElement('div'); awayFill.className = 'bar-fill-away';
-        awayFill.style.width = ((c.away || 0) * unitPx) + 'px';
+        awayFill.style.width = units(c.away || 0);
         track.append(homeFill, awayFill);
         const countEl = document.createElement('span'); countEl.className = 'bar-count';
         countEl.textContent = total || '';
@@ -757,8 +773,8 @@ const NETWORK_DATA = __NETWORK_DATA_JSON__;
     });
   }
 
-  renderDistTable(document.getElementById('playedDistTable'), NETWORK_DATA.played_table, 12);
-  renderDistTable(document.getElementById('availabilityDistTable'), NETWORK_DATA.availability_table, 12);
+  renderDistTable(document.getElementById('playedDistTable'), NETWORK_DATA.played_table);
+  renderDistTable(document.getElementById('availabilityDistTable'), NETWORK_DATA.availability_table);
 
   (function renderMultiplesTable() {
     const tbody = document.querySelector('#multiplesTable tbody');
