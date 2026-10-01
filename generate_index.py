@@ -35,15 +35,18 @@ def _tab_label(path):
 
 
 def _sort_key(label):
-    """Increasing year, then vår/höst/vinter within a year. Labels that
-    don't carry a recognizable season/year (e.g. a hand-edited title) sort
-    after everything else, alphabetically."""
+    """Newest first: decreasing year, then vinter/höst/vår within a year,
+    so the current season is the leftmost tab and the one that opens by
+    default. Labels that don't carry a recognizable season/year (e.g. a
+    hand-edited title) still sort after everything else, alphabetically -
+    hence the leading group flag rather than sorting the whole list in
+    reverse, which would float them to the front."""
     m = re.search(r"(vår|höst|vinter)\s+(\d{4})", label, re.IGNORECASE)
     if not m:
         return (1, 0, 0, label)
     season = m.group(1).lower()
     year = int(m.group(2))
-    return (0, year, SEASON_ORDER[season], label)
+    return (0, -year, -SEASON_ORDER[season], label)
 
 
 def build_index(out_dir):
