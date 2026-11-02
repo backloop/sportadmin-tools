@@ -34,6 +34,19 @@ the end of a run; don't stop while that count is non-zero.
 - `""` (blank) — genuinely unclear. Leave it and raise it with the user
   rather than guessing.
 
+**A bare club or sport name does not decide it — ask whether the comment
+says the player was *doing* something.** "MFF sommar fotboll" is a camp he
+attends, so `ok`; a lone "Mff" on the evening Malmö FF played at home is
+most likely a trip to watch a match, which is a social outing and `not`.
+The tell is a verb or an activity, not the name itself. Don't let an
+earlier `ok` on a comment that merely *contains* the same word carry the
+decision — check that the precedent described the same kind of
+involvement. (This cost a wrong call on 2026-11-02, caught by the user.)
+
+**Weigh the player's own history.** Someone in another club's academy
+reports it regularly; a name that appears once, ever, in two years of that
+player's comments is a one-off, not a standing commitment.
+
 Only `excused == "ok"` rows are credited by the analyzer's red curve, so
 a wrong call here changes the reported attendance.
 
