@@ -234,7 +234,14 @@ class SportadminGamesScraper:
 
 
     def wait_for_loading_bar_to_complete(self):
-        loader = self.page.locator(".viewport-frame-wrapper:has(#vpframe_1) .frame-loader")
+        # The site renders a second element with this class - an alert
+        # container, <div role="alert" class="frame-loader"> - alongside the
+        # real loading bar, which makes a bare .frame-loader match two
+        # elements and fail Playwright's strict mode. Exclude the alert and
+        # still take .first, so an extra sibling can never pick the wrong one.
+        loader = self.page.locator(
+            ".viewport-frame-wrapper:has(#vpframe_1) "
+            ".frame-loader:not([role='alert'])").first
         try:
             loader.wait_for(state="hidden", timeout=DEFAULT_TIMEOUT)
         except PlaywrightTimeoutError:
