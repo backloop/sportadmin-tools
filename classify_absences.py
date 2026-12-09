@@ -95,7 +95,8 @@ def _cmd_export_db(db_path, out_json):
     conn = sportadmin_db.connect(db_path)
     rows = conn.execute(
         "SELECT id, date, player_name, comment FROM training "
-        "WHERE state='Kommer ej' AND excused='' AND comment != ''").fetchall()
+        "WHERE state='Kommer ej' AND excused='' AND comment != '' "
+        f"AND {sportadmin_db.COUNTED_TRAINING_SQL}").fetchall()
     if not rows:
         print("Nothing to classify (no unreviewed 'Kommer ej' comments).")
         return
@@ -186,7 +187,8 @@ def _cmd_no_reason_db(db_path):
     conn = sportadmin_db.connect(db_path)
     cur = conn.execute(
         "UPDATE training SET excused='not' WHERE state='Kommer ej' AND excused='' "
-        "AND (comment IS NULL OR TRIM(comment)='')")
+        "AND (comment IS NULL OR TRIM(comment)='') "
+        f"AND {sportadmin_db.COUNTED_TRAINING_SQL}")
     conn.commit()
     print(f"Marked {cur.rowcount} reason-less 'Kommer ej' row(s) 'not' -> {db_path}")
 

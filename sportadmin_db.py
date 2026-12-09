@@ -86,12 +86,75 @@ CREATE TABLE IF NOT EXISTS scrape_state (
 """
 
 
+# Columns added for the Sportadmin 3 API scraper (sa3_scrape.py), which
+# stores *every* activity with the facts needed to classify it later,
+# instead of filtering at scrape time. Rows written by the old DOM scraper
+# have NULL in all of them - read NULL as "legacy row, already filtered the
+# old way" (a series match / a plain Träning / a group member).
+V3_COLUMNS = {
+    "matches": [
+        ("activity_id", "TEXT"),        # SportAdmin activity id (legacy id space)
+        ("group_id", "INTEGER"),
+        ("period_year", "INTEGER"),     # year of the group's period, e.g. 2027
+        ("collection_id", "INTEGER"),   # series id; NULL/0 = no series
+        ("start_time", "TEXT"),         # local HH:MM
+        ("home_team", "TEXT"),
+        ("away_team", "TEXT"),
+        ("description", "TEXT"),        # the calling's free text ("Champions Cup ...")
+        ("activity_type", "TEXT"),      # e.g. "Match"
+        ("is_cancelled", "INTEGER"),
+        ("opponent_org_id", "INTEGER"),
+        ("place_updated_at", "TEXT"),   # set when the venue was changed
+        ("comment", "TEXT"),            # the player's RSVP comment
+        ("is_leader", "INTEGER"),
+        ("is_temporary", "INTEGER"),
+    ],
+    "training": [
+        ("legacy_activity_id", "TEXT"), # = narvaro.activity_id of the same session
+        ("group_id", "INTEGER"),
+        ("period_year", "INTEGER"),
+        ("activity_category", "TEXT"),  # training/other/meeting/multiday/...
+        ("activity_type", "TEXT"),      # the type label, e.g. "Träning", "Övrigt"
+        ("start_time", "TEXT"),
+        ("description", "TEXT"),
+        ("is_leader", "INTEGER"),
+        ("is_temporary", "INTEGER"),
+    ],
+    "narvaro": [
+        ("activity_category", "TEXT"),
+        ("activity_name", "TEXT"),
+        ("is_leader", "INTEGER"),
+        ("is_temporary", "INTEGER"),
+    ],
+}
+
+# The training rows the reports count and classify_absences.py classifies:
+# a plain "Träning" for a group member. Coerver/Lewicki (named otherwise)
+# and type-Övrigt sessions are stored but not counted. Weekday rules are
+# per tab and live in the analyzer, not here.
+COUNTED_TRAINING_SQL = (
+    "(activity_category IS NULL OR (activity_category='training' "
+    "AND activity_name='Träning' AND COALESCE(is_leader,0)=0 "
+    "AND COALESCE(is_temporary,0)=0))")
+
+
+def _add_missing_columns(conn):
+    for table, columns in V3_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, sqltype in columns:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sqltype}")
+    conn.commit()
+
+
 def connect(db_path):
     """Open (creating if needed) the database and ensure the schema exists.
     Safe to call on every scrape run, not just once at migration time -
-    every statement is CREATE ... IF NOT EXISTS."""
+    every statement is CREATE ... IF NOT EXISTS, and the V3_COLUMNS are
+    only added when missing."""
     conn = sqlite3.connect(db_path)
     conn.executescript(SCHEMA)
+    _add_missing_columns(conn)
     return conn
 
 
@@ -109,10 +172,10 @@ def pending_classification_counts(conn):
     classify_absences.py afterwards."""
     no_reason = conn.execute(
         "SELECT COUNT(*) FROM training WHERE state='Kommer ej' AND excused='' "
-        "AND (comment IS NULL OR TRIM(comment)='')").fetchone()[0]
+        f"AND (comment IS NULL OR TRIM(comment)='') AND {COUNTED_TRAINING_SQL}").fetchone()[0]
     needs_judgment = conn.execute(
         "SELECT COUNT(*) FROM training WHERE state='Kommer ej' AND excused='' "
-        "AND TRIM(comment)<>''").fetchone()[0]
+        f"AND TRIM(comment)<>'' AND {COUNTED_TRAINING_SQL}").fetchone()[0]
     return no_reason, needs_judgment
 
 
@@ -237,3 +300,59 @@ def upsert_narvaro(conn, rows):
         if cur.rowcount:
             n += 1
     return n
+
+
+# --- Sportadmin 3 rows (dicts, as built by sa3_scrape.py) ------------------
+
+def _upsert(conn, table, key_cols, row, never_update=()):
+    cols = list(row)
+    updates = ", ".join(f"{c}=excluded.{c}" for c in cols
+                        if c not in key_cols and c not in never_update)
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
+        f"ON CONFLICT({', '.join(key_cols)}) DO UPDATE SET {updates}",
+        [row[c] for c in cols])
+
+
+def upsert_matches_v3(conn, rows):
+    """rows: dicts with the matches columns (date, match_number, series_name,
+    player_name, report_state, location + V3_COLUMNS). year/season are
+    derived here exactly as upsert_matches() does, so legacy readers keep
+    working; tab membership is decided by the analyzer from the facts."""
+    for row in rows:
+        row = dict(row)
+        row["year"] = int(row["date"][:4])
+        row["season"] = detect_row_season(row["series_name"])
+        _upsert(conn, "matches", ("match_number", "player_name"), row)
+    return len(rows)
+
+
+def upsert_training_v3(conn, rows):
+    """rows: dicts with the training columns. `excused` is never written by
+    an update (only defaulted on insert), so classifications survive any
+    re-scrape - same rule as upsert_training()."""
+    for row in rows:
+        row = dict(row)
+        row["iso_year"], row["iso_week"], row["weekday"] = _isocalendar(row["date"])
+        _upsert(conn, "training", ("activity_id", "player_name"), row,
+                never_update=("excused",))
+    return len(rows)
+
+
+def replace_narvaro_activity(conn, activity_id, rows):
+    """Replace every narvaro row of one activity with a fresh, complete
+    observation of it. The old scraper's rows carry display artefacts in
+    the name ("- " for temporary participants, "S " prefixes, ".."
+    truncation) that would otherwise sit next to the clean API names as
+    duplicates; the API's roster for an activity is complete, so the new
+    observation supersedes the old one."""
+    conn.execute("DELETE FROM narvaro WHERE activity_id=?", (str(activity_id),))
+    for row in rows:
+        conn.execute(
+            "INSERT OR IGNORE INTO narvaro (date, activity_id, player_name, state, "
+            "activity_category, activity_name, is_leader, is_temporary) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (row["date"], str(activity_id), row["player_name"], row["state"],
+             row["activity_category"], row["activity_name"],
+             row["is_leader"], row["is_temporary"]))
+    return len(rows)
