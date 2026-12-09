@@ -2,6 +2,62 @@
 Scrape a youth team's SportAdmin data (games, trainings, attendance) into SQLite through
 Sportadmin 3's read-only web API, and analyze who plays, who's available and who trains.
 
+## How it fits together
+
+```mermaid
+flowchart LR
+    subgraph site["SportAdmin (Sportadmin 3)"]
+        login["identity.sportadmin.se<br/>login page"]
+        api["office.sportadmin.se/club<br/>gRPC-Web API<br/>(protobuf over HTTP POST)"]
+    end
+
+    subgraph scrape["Scrape - Python + Playwright"]
+        creds[/".credentials"/]
+        browser["Headless Chromium<br/>(Playwright)"]
+        client["sa3_api.py<br/>protobuf codec + schema<br/>Get* calls only"]
+        scraper["sportadmin_scraper.py<br/>incremental, past-only<br/>dry-run diff / --write"]
+    end
+
+    tabs[/"tabs.json<br/>seasons + counting rules"/]
+    settings[/".settings"/]
+    db[("SQLite<br/>output_scraper/sportadmin.db<br/>matches · training · narvaro<br/>scrape_state")]
+
+    subgraph classify["Classify"]
+        cls["classify_absences.py<br/>no-reason / export / apply"]
+        llm(["LLM judgment<br/>(Claude Code)"])
+    end
+
+    subgraph analyze["Analyze - pandas"]
+        analyzer["sportadmin_analyzer.py<br/>one report per tab"]
+        index["generate_index.py"]
+    end
+
+    html[/"output_analyzer/*.html<br/>reports + tabbed index.html"/]
+    artifact(["Private claude.ai artifact"])
+
+    creds --> browser
+    browser -- "logs in" --> login
+    browser -- "hosts calls from the<br/>logged-in page (cookies, CSRF)" --> client
+    client <-->|"framed protobuf"| api
+    tabs -- "which periods" --> scraper
+    client --> scraper
+    scraper -- "upsert every game,<br/>activity and Närvaro mark" --> db
+    db <-->|"training.excused"| cls
+    cls <--> llm
+    db --> analyzer
+    tabs -- "which rows count" --> analyzer
+    settings -- "HOME_LOCATIONS,<br/>paths" --> analyzer
+    analyzer --> html
+    index --> html
+    html -- "published by hand" --> artifact
+```
+
+The scraper stores facts, never policy: every game and activity goes into
+the database with what's needed to classify it, and which rows a season
+counts is decided by `tabs.json` rules in the analyzer. The only step that
+needs judgment, whether an absence is excused, sits between the two and
+writes one column (`training.excused`).
+
 ## Setup
 ### Use pipenv to create a sandbox environment
     pipenv install
