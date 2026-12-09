@@ -12,3 +12,6 @@ __pycache__/
 sportadmin.csv
 sportadmin.run*.csv
 *_verify.jsonl
+
+# Local working files (e.g. one-off report builders) - never committed
+/scratchpad/
