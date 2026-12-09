@@ -1,10 +1,10 @@
 [
-  {"season": "vår", "year": 2025, "weeks": "2501-2525"},
-  {"season": "höst", "year": 2025, "weeks": "2530-2545"},
-  {"season": "vinter", "year": 2025, "weeks": "2546-2611"},
-  {"season": "vår", "year": 2026, "weeks": "2612-2625"},
-  {"season": "höst", "year": 2026, "weeks": "2630-2645", "series_order": ["A2", "A", "C4"]},
-  {"season": "vinter", "year": 2026, "weeks": "2646-2711",
+  {"season": "vår", "year": 2025, "weeks": "2501-2525", "training_weekdays": "mån,tis,ons,tor"},
+  {"season": "höst", "year": 2025, "weeks": "2530-2545", "training_weekdays": "mån,tis,ons,tor"},
+  {"season": "vinter", "year": 2025, "weeks": "2546-2611", "training_weekdays": "mån,tis,ons,tor"},
+  {"season": "vår", "year": 2026, "weeks": "2612-2625", "training_weekdays": "mån,tis,ons,tor"},
+  {"season": "höst", "year": 2026, "weeks": "2630-2645", "training_weekdays": "mån,tis,ons,tor", "series_order": ["A2", "A", "C4"]},
+  {"season": "vinter", "year": 2026, "weeks": "2646-2711", "training_weekdays": "mån,tis,ons,tor",
    "series_pattern": "vinter|Champions Cup", "match_dates": "2026-10-01..2027-03-31",
    "derived_series": [{"name": "Champions Cup", "description_pattern": "Champions Cup"}]}
 ]
