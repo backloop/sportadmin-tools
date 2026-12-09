@@ -4,52 +4,53 @@ Sportadmin 3's read-only web API, and analyze who plays, who's available and who
 
 ## How it fits together
 
-```mermaid
-flowchart LR
-    subgraph site["SportAdmin (Sportadmin 3)"]
-        login["identity.sportadmin.se<br/>login page"]
-        api["office.sportadmin.se/club<br/>gRPC-Web API<br/>(protobuf over HTTP POST)"]
-    end
-
-    subgraph scrape["Scrape - Python + Playwright"]
-        creds[/".credentials"/]
-        browser["Headless Chromium<br/>(Playwright)"]
-        client["sa3_api.py<br/>protobuf codec + schema<br/>Get* calls only"]
-        scraper["sportadmin_scraper.py<br/>incremental, past-only<br/>dry-run diff / --write"]
-    end
-
-    tabs[/"tabs.json<br/>seasons + counting rules"/]
-    settings[/".settings"/]
-    db[("SQLite<br/>output_scraper/sportadmin.db<br/>matches · training · narvaro<br/>scrape_state")]
-
-    subgraph classify["Classify"]
-        cls["classify_absences.py<br/>no-reason / export / apply"]
-        llm(["LLM judgment<br/>(Claude Code)"])
-    end
-
-    subgraph analyze["Analyze - pandas"]
-        analyzer["sportadmin_analyzer.py<br/>one report per tab"]
-        index["generate_index.py"]
-    end
-
-    html[/"output_analyzer/*.html<br/>reports + tabbed index.html"/]
-    artifact(["Private claude.ai artifact"])
-
-    creds --> browser
-    browser -- "logs in" --> login
-    browser -- "hosts calls from the<br/>logged-in page (cookies, CSRF)" --> client
-    client <-->|"framed protobuf"| api
-    tabs -- "which periods" --> scraper
-    client --> scraper
-    scraper -- "upsert every game,<br/>activity and Närvaro mark" --> db
-    db <-->|"training.excused"| cls
-    cls <--> llm
-    db --> analyzer
-    tabs -- "which rows count" --> analyzer
-    settings -- "HOME_LOCATIONS,<br/>paths" --> analyzer
-    analyzer --> html
-    index --> html
-    html -- "published by hand" --> artifact
+```text
+   .credentials
+        │
+        ▼
+ ┌──────────────────────────┐     logs in     ┌──────────────────────────────┐
+ │ Headless Chromium        │────────────────▶│ identity.sportadmin.se       │
+ │ (Playwright)             │                 │ login page                   │
+ └─────────────┬────────────┘                 └──────────────────────────────┘
+               │ calls run inside the logged-in page
+               │ (its cookies and CSRF token)
+               ▼
+ ┌──────────────────────────┐ framed protobuf ┌──────────────────────────────┐
+ │ sa3_api.py               │◀───────────────▶│ office.sportadmin.se/club    │
+ │ protobuf codec + schema  │                 │ gRPC-Web API (Sportadmin 3)  │
+ │ read-only: Get* calls    │                 └──────────────────────────────┘
+ └─────────────┬────────────┘
+               ▼
+ ┌──────────────────────────┐  which periods  ┌──────────────────────────────┐
+ │ sportadmin_scraper.py    │◀────────────────┤ tabs.json                    │
+ │ incremental, past-only   │                 │ seasons + counting rules     │
+ │ dry-run diff / --write   │                 └─────────────────────────┬────┘
+ └─────────────┬────────────┘                                           │
+               │ upserts every game,                                    │
+               │ activity and Närvaro mark                              │
+               ▼                                                        │
+ ┌──────────────────────────┐  excused  ┌──────────────────────┐        │
+ │ SQLite: sportadmin.db    │◀─────────▶│ classify_absences.py │        │
+ │ matches · training       │           │ + LLM judgment       │        │
+ │ narvaro · scrape_state   │           └──────────────────────┘        │
+ └─────────────┬────────────┘                                           │
+               ▼                                                        │
+ ┌──────────────────────────┐              which rows count             │
+ │ sportadmin_analyzer.py   │◀──────────────────────────────────────────┘
+ │ pandas, one report       │
+ │ per tabs.json tab        │◀── .settings: home venues, paths
+ └─────────────┬────────────┘
+               ▼
+ ┌──────────────────────────┐
+ │ HTML reports             │
+ │ + generate_index.py      │
+ │ tabbed index.html        │
+ └─────────────┬────────────┘
+               ▼
+ ┌──────────────────────────┐
+ │ private claude.ai        │
+ │ artifact (by hand)       │
+ └──────────────────────────┘
 ```
 
 The scraper stores facts, never policy: every game and activity goes into
