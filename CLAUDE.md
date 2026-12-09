@@ -27,7 +27,9 @@ the end of a run; don't stop while that count is non-zero.
 
 - `ok` — illness, injury, or a conflicting *organized* activity (another
   sport's training/match, a scheduled commitment). Vague "needs rest" /
-  "vilar" counts as `ok`. A funeral counts as `ok`.
+  "vilar" counts as `ok`. A funeral counts as `ok`. So does a transport
+  failure outside the family's control ("Inställd buss" - the bus was
+  cancelled): the player meant to come.
 - `not` — travel, social events, school-only activities (class party,
   class reunion, tired after a school run), or any other discretionary
   reason. Also everything with no comment at all (step 1).
