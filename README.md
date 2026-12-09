@@ -1,5 +1,6 @@
 # sportadmin-tools
-Scrape website using Playwright+Python to easily traverse login/password page and iframes.
+Scrape a youth team's SportAdmin data (games, trainings, attendance) into SQLite through
+Sportadmin 3's read-only web API, and analyze who plays, who's available and who trains.
 
 ## Setup
 ### Use pipenv to create a sandbox environment
@@ -29,12 +30,6 @@ is missing.
     # location; a match counts as "home" if any of them match, else "away".
     HOME_LOCATIONS="<location1>","<location2>"
 
-    # sportadmin_scraper.py --verify only: path+filename prefix for
-    # PREFIX_verify.jsonl (the one remaining file-based output - a QA
-    # artifact for the scrape process itself, not scraped data; see
-    # "Verification" below). Falls back to ./sportadmin if unset.
-    SCRAPER_OUTPUT=output_scraper/sportadmin
-
     # sportadmin_scraper.py: SQLite database to write scraped data to.
     # Falls back to output_scraper/sportadmin.db if unset.
     SCRAPER_DB=output_scraper/sportadmin.db
@@ -44,8 +39,7 @@ is missing.
     # back to the current directory if unset.
     ANALYZER_OUT_DIR=output_analyzer
 
-    # Both tools: path to tabs.json (see "Config-driven batch mode"
-    # below). Falls back to ./tabs.json if unset.
+    # Both tools: path to tabs.json (see "tabs.json" below). Falls back to ./tabs.json if unset.
     TABS_CONFIG=tabs.json
 
 Each key can also be set for a single run via a matching CLI flag
@@ -53,172 +47,119 @@ Each key can also be set for a single run via a matching CLI flag
 takes precedence over `.settings`.
 
 ### Run commands inside pipenv
-    pipenv run python3 sportadmin_scraper.py       # scrapes every tab in tabs.json
+    pipenv run python3 sportadmin_scraper.py           # dry run: diff against the DB
+    pipenv run python3 sportadmin_scraper.py --write   # scrape and store
     pipenv run python3 sportadmin_analyzer.py output_scraper/sportadmin.db
 
-Headful under Xvfb via `./run.sh`. Set `HEADLESS=1` to run headless.
+`./run.sh` is the same as the `--write` line. The browser runs headless
+(`--headful` to watch it); no Xvfb needed.
 
-### Config-driven batch mode: tabs.json
-A club's season calendar - which (season, year) "tabs" exist, and what
-calendar weeks scope each one's training-attendance data - lives in one
-JSON file, `tabs.json` (path: `TABS_CONFIG` in `.settings`, default
-`./tabs.json`). Unlike `.settings`/`.credentials` it's not git-ignored:
-it isn't secret, and its year-to-year history is worth keeping.
+### tabs.json: seasons and what they count
+A club's season calendar - which (season, year) "tabs" exist, what calendar
+weeks scope each one's training data, and which games and sessions it
+counts - lives in one JSON file, `tabs.json` (path: `TABS_CONFIG` in
+`.settings`, default `./tabs.json`). Unlike `.settings`/`.credentials` it's
+not git-ignored: it isn't secret, and its year-to-year history is worth
+keeping.
 
     [
-      {"season": "vår", "year": 2025, "weeks": "2501-2525"},
-      {"season": "höst", "year": 2025, "weeks": "2530-2545"},
-      {"season": "vinter", "year": 2025, "weeks": "2546-2611"},
-      {"season": "vår", "year": 2026, "weeks": "2612-2625"},
+      {"season": "vår", "year": 2026, "weeks": "2612-2625",
+       "training_weekdays": "mån,tis,ons,tor"},
       {"season": "höst", "year": 2026, "weeks": "2630-2645",
-       "series_order": ["A2", "A", "C4"]}
+       "training_weekdays": "mån,tis,ons,tor", "series_order": ["A2", "A", "C4"]},
+      {"season": "vinter", "year": 2026, "weeks": "2646-2711",
+       "training_weekdays": "mån,tis,ons,tor",
+       "series_pattern": "vinter|Champions Cup", "match_dates": "2026-10-01..2027-03-31",
+       "derived_series": [{"name": "Champions Cup", "description_pattern": "Champions Cup"}]}
     ]
 
-`weeks` is a comma-separated list of `YYWW-YYWW` ranges (2-digit year +
-2-digit ISO week at both ends, so a range can cross a year boundary
-cleanly, e.g. `2546-2611` for a vinter season running November into
-February) - almost always one range, since a tab is already one specific
-year. `series_pattern` is optional and defaults to `season` - spell it
-out only for a tab that needs a different regex (e.g. a specific
-team/age group).
+| key | meaning |
+|---|---|
+| `season`, `year` | required; one report per tab |
+| `weeks` | required; comma-separated `YYWW-YYWW` ranges (2-digit year + 2-digit ISO week, so a range can cross New Year, e.g. `2546-2611`) scoping the training-attendance report |
+| `series_pattern` | regex matched against a game's series name; default: the season word (`vår` matches "P12 Sydvästra C4, vår") |
+| `match_dates` | `YYYY-MM-DD..YYYY-MM-DD` the tab's games may fall on; default: the tab's calendar year. A winter tab crossing New Year spells it out |
+| `derived_series` | gives a game *without* a series in SportAdmin (a cup, a friendly) a series name when its calling's description matches `description_pattern` (case-insensitive regex) - then `series_pattern`, `series_order` and the per-series tables treat it like a league series |
+| `training_weekdays` | only sessions on these weekdays count toward the training report (Fridays are voluntary in this team); default: every weekday. The analyzer's `--weekdays` overrides it |
+| `series_order` | display order of the tab's series (and the player sort priority in series-by-series rankings); default alphabetical, unlisted series appended |
 
-`series_order` is optional too: the order that tab's match series appear
-in, for both the console reports and the HTML tables (e.g. `["A2", "A",
-"C4"]` to lead with the strongest team rather than the alphabetically
-first). Omit it for alphabetical, as before. A series the data has but the
-list doesn't is appended after it alphabetically, so one appearing
-mid-season still shows up; a name the data doesn't have is just absent.
-Note it also sets the *player* sort priority in the reports that rank
-players series-by-series - leading with `A2` ranks by A2 participation
-first, which is generally the point of setting it.
-
-Running `sportadmin_scraper.py` with **no scrape-scope flag at all**
-(neither `--series-pattern` nor `--trainings`) loads `tabs.json` and, in
-one invocation: scrapes each tab's matches, then scrapes training +
-Närvaro once per *distinct year* across all tabs (not once per tab -
-Kallelser has no season concept, so vår 2025 and höst 2025 share one
-training scrape). Giving `--series-pattern`/`--trainings` explicitly
-still works exactly as a single one-off scrape, bypassing `tabs.json`
-entirely - useful for re-scraping just one season without touching every
-tab. `sportadmin_analyzer.py` reads the same file for training's
-week-range scoping (see "Training attendance trend" below) - one source
-of truth for both scripts.
-
-#### Incremental, past-only scraping
-Batch mode scrapes **only past events, and only the part it doesn't
-already have**, because a big extraction is exactly what makes this site
-flaky:
-
-- **Nothing in the future.** The scan always ends at today. Future
-  fixtures/sessions are never opened (their RSVPs aren't wanted anyway).
-- **A trailing re-verification window.** The scan starts 14 days
-  (`RESCRAPE_BUFFER_DAYS`) before the date that scope was last *scanned
-  through*, so recently-scraped rows get re-checked every run - late RSVP
-  changes and corrections land - while the settled bulk of a season is
-  never re-opened.
-- **First scrape of a scope** has no watermark to work from, so it scans
-  that scope's whole history up to today (still past-capped). This is also
-  what makes the upgrade automatic: an existing database has no watermarks
-  yet, so the first run after this change bootstraps itself.
-- `--force` ignores the watermark and re-scans everything up to today.
-
-The watermark lives in a `scrape_state` table and is a record of what was
-actually **scanned**, not an inference from the rows present. That
-distinction matters: a future-dated row (as every pre-incremental full
-scrape produced) becomes "past" as time passes, and a `MAX(date)`-style
-cursor would be dragged forward over dates that were never scanned,
-skipping them permanently. It also only ever moves forward, and only after
-a scrape that actually covered its whole window - a run cut short by
-`--max-matches`, an aborted walk (`row_walk_overrun`,
-`walk_aborted_by_exception`) or a crash leaves it where it was, so the
-uncovered remainder is picked up next time.
-
-What makes this cheap rather than cosmetic: the per-row date check runs
-*before* the row's detail page is opened, and a row skipped that way
-doesn't cost a list rebuild either (the list is only rebuilt when a detail
-page actually replaced it). When a training walk reaches the end of a
-page it advances Kallelser's paginator *in place* rather than re-entering
-the list, so a window that legitimately skips everything it scans costs
-one page advance per page instead of a full re-entry each time — and,
-more importantly, can get past page 2 at all (a re-entry returns to page
-1, so on a 3+ page list it would otherwise oscillate). Every run logs the ratio - measured live on
-one real tab, the same training walk went from **48 activities opened / 50
-list rebuilds** covering its whole history (~12 min) to **6 opened / 8
-rebuilds** for a three-week incremental window (~1.7 min). Before this
-change, a list rebuild happened once per *scanned* row regardless of
-whether anything was opened, and `load_trainings_page()` - the rebuild for
-training - is the flakiest call in the scraper.
-
-The tab's `weeks` range is deliberately **not** used as a scrape bound -
-it stays an analyzer-side concern, so a match rescheduled into a break, or
-off-season training, is still captured exactly as before.
+The scraper reads `tabs.json` only to know which SportAdmin periods to
+cover (every year a tab's `year` or `weeks` touches - vinter 2026 needs
+2026 and 2027). Everything about *which rows count* is applied by the
+analyzer, so changing a rule never needs a rescrape.
 
 ## Tools
 ### sportadmin_scraper.py
-Scrapes every match in the matching series/period and writes to the
-`matches` table of a SQLite database (`sportadmin_db.py`'s schema;
-`--db-path`, default `SCRAPER_DB` from `.settings` or
-`output_scraper/sportadmin.db`) - upserted by `(match_number,
-player_name)`, so re-scraping any range is idempotent, never duplicating
-rows. One row per club member per match, taken from the four attendance
-tabs (`Kommer`, `Kommer ej`, `Ej svarat`, `Ej kallad`).
+SportAdmin moved to **Sportadmin 3** in December 2026. Its member-group
+pages (Matcher, Kallelser, Närvaro) are React pages that load everything
+through gRPC-Web calls, and the scraper now makes those same calls
+directly (`sa3_api.py`) instead of walking the DOM. Playwright is still
+used to log in like a person; after that every request is made from
+inside the logged-in page, so cookies, origin and CSRF are the site's own.
 
-Key flags:
+`sa3_api.py` is **read-only by construction**: it refuses any method not
+named `Get*`. It needs no protobuf library either - it carries a small
+codec and a hand-written schema of just the fields used, taken from the
+schema embedded in the site's JS bundle. A field the site adds later is
+ignored; one it renumbers shows up as a missing value. The endpoints:
+
+| call | gives |
+|---|---|
+| `GetGroupGamesContext` | the user's groups per period ("Fotboll 2026" ...) |
+| `GetGroupGamesPageData` | every game of a group: date, venue, teams, series, match number, cancelled |
+| `GetGroupCallings` | every activity with a calling (training, Coerver, kiosk duty, ...) |
+| `GetCallingEditPage` | one activity's per-person answers: status, comment, pre-report, leader/temporary flags, the description |
+| `GetAttendancePageData` | the whole Närvaro grid of a period in one call |
+
+**It scrapes everything** for the groups of every period `tabs.json`
+touches, and stores next to each row the facts needed to decide later
+whether it counts:
+
+- `matches`: every game - series, cups, friendlies - one row per person
+  per game, with `series_name` (blank when SportAdmin has none),
+  `description`, `home_team`/`away_team`, `is_cancelled`, `start_time`,
+  `is_leader`/`is_temporary`, the RSVP `comment`. `report_state` is the old
+  UI's wording: invited players are `Kommer`/`Kommer ej`/`Ej svarat`; not
+  invited, the pre-report shows: `Tillgänglig`/`Ej tillgänglig`/`Ej
+  förhandsrapporterad`, or `Ej kallad` for a game without pre-reporting.
+  Games with no match number (friendlies, cups) are keyed `sa-<activity id>`.
+- `training`: every non-game activity, with `activity_category`
+  (training/other/meeting/multiday), `activity_type` (the type label, e.g.
+  "Träning", "Övrigt"), `activity_name`, `description`, `start_time`, all
+  answer states including `Ej svarat`/`Ej kallad`, and every comment.
+  `excused` is never written by a scrape (see `classify_absences.py`).
+- `narvaro`: the coach's presence marks for every confirmed activity -
+  `present`/`absent` per person - with `activity_category` and
+  `is_leader`/`is_temporary`. Each activity's rows are replaced by its
+  fresh observation (the old grid's `- `/`S ` name prefixes and `..`
+  truncation are gone).
+
+Rows from the old DOM scraper have NULL in those fact columns; the
+analyzer reads NULL as "already filtered the old way".
+
+**Default is a dry run**: it builds every row, diffs it against the
+database (new rows by kind, changed fields with examples, rows not
+re-observed, Närvaro present-sets), and writes nothing. `--write` upserts.
+Upserts never delete: a player who has left the group drops out of the
+API's lists, and their old rows stay.
+
+Incremental and past-only: nothing that hasn't started is read, and per
+group the scan starts 14 days (`RESCRAPE_BUFFER_DAYS`) before the date it
+was last scanned through (`sa3:<group_id>` in `scrape_state`), so late RSVP
+changes land. A group never scanned by this tool is scanned over its whole
+history - the first run backfilled 31 training sessions the old scraper
+had missed. `--force` re-scans everything (still past-only). Närvaro is one
+call per period and always refreshed in full.
 
 | flag | meaning |
 |---|---|
-| `--series-pattern RE` | regex matched against series link names (e.g. `vår`); omit along with `--trainings` for config-driven batch mode (see above) |
-| `--year YYYY` | Period dropdown selection (default: current year) |
-| `--start-date` / `--end-date` | keep only matches in the range; checked *before* a row's detail page is opened, so an out-of-range row is nearly free. Overrides the computed window in batch mode |
-| `--force` | batch mode only: ignore the incremental cursor and re-scan everything up to today (still no future events) |
-| `--runs N` | scrape N times; upsert a majority-vote merge of the N attempts (guards against transient per-run site flakiness) |
-| `--db-path PATH` | SQLite database to write to (default: `SCRAPER_DB` from `.settings`, or `output_scraper/sportadmin.db`) |
-| `--verify` | run per-match consistency checks; write `PREFIX_verify.jsonl` (the one remaining file-based output) |
-| `--max-matches N` | stop after N matches/activities actually *opened* (tuning aid); rows skipped before their detail page opens don't count |
-| `--debug` | verbose logging |
+| `--write` | store the result (default: dry-run diff) |
+| `--force` | ignore the scanned-through watermark |
+| `--dump JSON` | also write every built row to a JSON file, for inspection |
+| `--db-path PATH` | database (default: `SCRAPER_DB` from `.settings`, or `output_scraper/sportadmin.db`) |
+| `--headful`, `--debug` | watch the browser / verbose logging |
 
-The attendance grid is Blazor Server (server-rendered DOM over a SignalR
-WebSocket) inside a cross-origin iframe and uses row virtualization.
-`blazor_idle.js` (installed via `add_init_script`) instruments the socket so
-`wait_for_blazor_idle()` can tell when a render batch has settled; each tab is
-then scroll-harvested until every row is read.
-
-#### Training sessions (`--trainings`)
-`--trainings` switches the whole run to scrape training sessions from the
-"Kallelser" tab instead of matches from "Matcher" — upserts
-`date,activity_id,activity_name,player_name,state,location,excused,comment`
-rows into the `training` table, by `(activity_id, player_name)` - a
-re-scrape never overwrites an existing `excused` classification, since a
-freshly scraped row's own `excused` is always blank anyway. Only
-`Kommer`/`Kommer ej` are collected (not `Ej svarat`/`Ej kallad`); for
-`Kommer ej` rows the member's free-text "Kommentar" is captured too.
-`excused` is always written blank by the scraper — see
-`classify_absences.py` below for how it gets filled in.
-
-`--activity-type`/`--activity-name` (both default `Träning`) select the
-"Typ" filter on the Kallelser page and the expected activity name. These are
-**not** always 1:1 in practice — a club can file inter-club friendlies or
-named sessions (e.g. "Ambitionsträning - Coerver") under the same activity
-*type* as plain training. Every activity whose type matches but whose name
-doesn't is skipped and logged as a warning, so the exclusion is auditable
-rather than silently assumed. `--verify` is not supported together with
-`--trainings` (the consistency-check machinery is match-specific).
-
-`--trainings` also scrapes actual attendance from the separate "Närvaro" ->
-"Rapportera närvaro" grid (the coach's real, ground-truth presence marks —
-distinct from the self-reported "Kommer"/"Kommer ej" above), upserting
-`date,activity_id,player_name,state` (`state` is `present` or `absent`)
-into the `narvaro` table - keyed on the *full row*, not just
-`(activity_id, player_name)`, since the source data has genuine duplicate
-`(activity_id, player_name)` pairs with conflicting present/absent states
-(concentrated on a handful of names, likely coaches/leaders double-listed
-on the roster) that a narrower key would silently collapse. This runs
-automatically, once per invocation regardless of `--runs N` (it's a
-single read of already coach-confirmed data, not subject to the
-live-tab-race flakiness `--runs` exists for elsewhere). Its `activity_id`
-is a different id namespace than the training table's - the two are only
-ever cross-referenced by date, at analysis time (see "Training attendance
-trend" below).
+A full scan of three periods is about 500 calls and four minutes.
 
 #### classify_absences.py
 An intermediate step between scraping and analysis, in two commands and
@@ -234,7 +175,8 @@ table (dispatched by file extension - a `.db` path uses SQL):
     pipenv run python3 classify_absences.py apply sportadmin.db classifications.json
 
 `export` collects every un-reviewed `Kommer ej` row with a comment (blank
-`excused`) into a JSON file, one `{id, date, player, comment}` per row.
+`excused`) that the reports count - a plain "Träning" for a group member,
+not kiosk duty or a Coerver session - into a JSON file, one `{id, date, player, comment}` per row.
 Each `id` should then be classified `ok` (illness, injury, or a
 conflicting organized activity — an excused absence), `not` (travel, a
 social event, or another discretionary reason), or `""` if genuinely
@@ -264,27 +206,6 @@ finished while rows are pending.
 anmäld Kommer ej" attendance curve credits as attendance on top of actual
 Närvaro presence — see below.
 
-### Verification
-
-`--verify` writes one JSON record per match to `PREFIX_verify.jsonl` with the
-tab labels `(N/M)`, parsed member/leader counts, and the result of eight
-consistency assertions (`sa_checks.py`) — e.g. Σ parsed members == Σ label N,
-every `(matchid, player)` unique across tabs, every state in the known set,
-no dirty names. Nothing is ever discarded: all harvested rows are written and
-anything suspect is flagged in the jsonl (`grep '"result": "warn"'`).
-
-`verify_scrape.py`/`run_verify.sh`/`run_10x.sh` re-run the CSV-checkable
-subset offline, plus cross-run determinism and an optional `--baseline`
-diff - **currently broken**: they still call the scraper's old
-`--output PREFIX` flag, removed when scraping became database-backed.
-Fixing their CSV-era workflow for the database is a separate, not yet
-done task; `--verify`'s own `PREFIX_verify.jsonl` above is unaffected and
-still works.
-
-Note: when re-scraping a past season, the `Ej kallad` tab reflects *current* club
-membership — players who have since left will be absent (and the tab labels
-exclude them too), so an old baseline can legitimately differ by those names.
-
 ### sportadmin_analyzer.py
 Reads scraped data and prints player statistics to the console:
 * Total reported availability, pre-reported or actually played.
@@ -295,11 +216,13 @@ Reads scraped data and prints player statistics to the console:
 
 `INPUT` is a required positional argument, dispatched by extension:
 - a path ending in `.db` reads from that SQLite database. With no
-  `--season`/`--year`, batch mode analyzes every `(season, year)` found
-  in the `matches` table (each writing its own network graph HTML, plus
-  one shared `index.html` — see `generate_index.py` below); giving both
-  together analyzes just that one instead (giving only one is an error -
-  ambiguous).
+  `--season`/`--year`, batch mode writes one report per `tabs.json` tab
+  (each its own network graph HTML, plus one shared `index.html` — see
+  `generate_index.py` below); giving both together analyzes just that tab
+  (giving only one is an error - ambiguous). A tab's games are those on
+  its `match_dates` whose series (or `derived_series` name) matches its
+  `series_pattern`, not cancelled, without leaders' rows; its training is
+  plain "Träning" for group members on its `training_weekdays`.
 - anything else is the legacy CSV path: a single scraped CSV file, or a
   directory of them (every `*.csv` file directly inside it, excluding
   `_training.csv`/`_narvaro.csv` siblings); with `--season`, a file
@@ -310,8 +233,7 @@ Flags: `--season {vår,höst,vinter}` (CSV input: only analyze that season
 out of the file, labeling anything else `alla`; `.db` input: paired with
 `--year`, select a single report - see above), `--year YYYY` (`.db`
 input only), `--list` (print the seasons present - CSV: in the input
-file(s); `.db`: `"season year"` pairs across the whole database - and
-exit, instead of analyzing), `-o`/`--obfuscate` (replace player names
+file(s); `.db`: the `tabs.json` tabs - and exit, instead of analyzing), `-o`/`--obfuscate` (replace player names
 with `Player_NN` everywhere, as in the samples below), and
 `--home-locations PATTERN [PATTERN ...]` (regex fragments matched
 against each match's venue; a match is "home" if any pattern matches,
@@ -356,8 +278,7 @@ one shared table spanning every year ever scraped). Which season a
 report belongs to is detected the same way `--list` does (from the
 season word appearing in its own match rows, or from the `(season, year)`
 being built directly in `.db` batch mode), and that `(season, year)`
-tab's `weeks` range from `tabs.json` (see "Config-driven batch mode"
-above) is used to keep only training sessions in those calendar weeks —
+tab's `weeks` range from `tabs.json` (see "tabs.json" above) is used to keep only training sessions in those calendar weeks —
 so vår/höst/vinter each get their own scoped slice rather than all three
 showing the identical full history. A `(season, year)` with no matching
 tab in `tabs.json` (or one with no `weeks`), or a tab whose range doesn't

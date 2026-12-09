@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS scrape_state (
 """
 
 
-# Columns added for the Sportadmin 3 API scraper (sa3_scrape.py), which
+# Columns added for the Sportadmin 3 API scraper (sportadmin_scraper.py), which
 # stores *every* activity with the facts needed to classify it later,
 # instead of filtering at scrape time. Rows written by the old DOM scraper
 # have NULL in all of them - read NULL as "legacy row, already filtered the
@@ -302,7 +302,7 @@ def upsert_narvaro(conn, rows):
     return n
 
 
-# --- Sportadmin 3 rows (dicts, as built by sa3_scrape.py) ------------------
+# --- Sportadmin 3 rows (dicts, as built by sportadmin_scraper.py) ------------------
 
 def _upsert(conn, table, key_cols, row, never_update=()):
     cols = list(row)

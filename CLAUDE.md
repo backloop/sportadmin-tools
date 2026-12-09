@@ -52,11 +52,18 @@ a wrong call here changes the reported attendance.
 
 ## Other things worth knowing
 
+- Scrape with `pipenv run python3 sportadmin_scraper.py --write`. Without
+  `--write` it is a dry run that only prints a diff against the database -
+  run that first after any change to the scraper, and read it.
+- SportAdmin is on Sportadmin 3 (since 2026-12): the scraper calls the
+  site's read-only gRPC-Web API (`sa3_api.py`), and stores *every* game and
+  activity with the facts to classify it. Which rows a season counts
+  (series, Champions Cup, weekday rules) is decided by `tabs.json` rules in
+  the analyzer - change a rule there, never by filtering in the scraper.
 - The database (`output_scraper/sportadmin.db`) is the source of truth;
   the CSVs under `output_scraper/old/` are legacy. Scraping is
-  incremental and past-only — see README's "Incremental, past-only
-  scraping".
+  incremental and past-only — see README's "sportadmin_scraper.py".
 - `tabs.json` defines the season calendar (which season/year tabs exist,
-  their week ranges, optional series display order) for both the scraper
-  and the analyzer.
+  their week ranges) and each tab's counting rules (`series_pattern`,
+  `match_dates`, `derived_series`, `training_weekdays`, `series_order`).
 - Run everything through `pipenv run`.

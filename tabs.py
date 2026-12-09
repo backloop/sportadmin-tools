@@ -29,7 +29,7 @@ alphabetical. Series present in the data but missing from the list are
 appended after it, alphabetically, so one appearing mid-season still shows
 up; names in the list that the data doesn't have are ignored.
 
-Since the Sportadmin 3 scraper (sa3_scrape.py) stores every game and every
+Since the Sportadmin 3 scraper (sportadmin_scraper.py) stores every game and every
 activity, a tab also says which of them it counts - all optional:
 
 `match_dates` ("YYYY-MM-DD..YYYY-MM-DD"): the dates a tab's games may fall
