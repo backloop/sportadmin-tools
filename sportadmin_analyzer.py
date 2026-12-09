@@ -21,7 +21,7 @@ from settings import load_settings
 import generate_index
 import sportadmin_db
 from sportadmin_db import SEASONS
-from tabs import load_tabs
+from tabs import load_tabs, parse_weekdays, WEEKDAY_MAP
 
 
 class NoMatchingSeasonError(Exception):
@@ -52,25 +52,6 @@ def narvaro_sibling_path(csv_path):
     sibling to, not chained after, training_sibling_path()'s file."""
     stem, ext = os.path.splitext(csv_path)
     return stem + "_narvaro" + ext
-
-
-WEEKDAY_MAP = {"mån": 0, "tis": 1, "ons": 2, "tor": 3, "fre": 4, "lör": 5, "sön": 6}
-
-
-def parse_weekdays(spec):
-    """None -> None (no filter). 'mån,ons' -> {0, 2}. Comma-separated,
-    case-insensitive, whitespace-trimmed 3-letter Swedish abbreviations.
-    Raises ValueError naming the bad token if one isn't recognized."""
-    if not spec:
-        return None
-    days = set()
-    for token in spec.split(","):
-        key = token.strip().lower()
-        if key not in WEEKDAY_MAP:
-            raise ValueError(f"unrecognized weekday {token.strip()!r} "
-                             f"(expected one of: {', '.join(WEEKDAY_MAP)})")
-        days.add(WEEKDAY_MAP[key])
-    return days
 
 
 def detect_seasons(filename):
@@ -143,25 +124,45 @@ class SportadminGamesAnalyzer:
         self._build_match_df(rows, season, lambda: detect_seasons(filename))
 
 
-    def load_from_db(self, conn, season, year):
-        """SQLite-backed equivalent of load(filename). Unlike --season
-        against a CSV (which filters rows within one already-selected
-        file), season/year here are what SELECT which rows to pull in the
-        first place - both are required (see __main__), there's no
-        "analyze the whole table at once" mode."""
+    def load_from_db(self, conn, tab):
+        """SQLite-backed equivalent of load(filename), for one tabs.json tab.
+
+        The database holds every game the Sportadmin 3 scraper saw (series,
+        cups, friendlies) plus the facts to tell them apart; the tab's
+        rules decide which count here:
+          - played on a date within the tab's match_dates (default: its
+            calendar year),
+          - a series name matching series_pattern, where a game with no
+            series takes its name from the first derived_series rule whose
+            description_pattern matches its calling's description,
+          - not cancelled, and the row is not a leader's. A temporary
+            participant (a guest player) who played is kept - the old
+            scraper listed them too.
+        Rows from the old DOM scraper have NULL in those fact columns and
+        were filtered the same way when scraped, so they pass."""
+        first, last = tab["match_dates"]
         rows = conn.execute(
-            "SELECT date, match_number, series_name, player_name, "
-            "report_state, location FROM matches WHERE season=? AND year=? "
-            "ORDER BY date", (season, year)).fetchall()
+            "SELECT date, match_number, series_name, player_name, report_state, "
+            "location, description FROM matches WHERE date BETWEEN ? AND ? "
+            "AND COALESCE(is_cancelled,0)=0 AND COALESCE(is_leader,0)=0 "
+            "ORDER BY date", (first, last)).fetchall()
+        selected = []
+        for date_str, number, series, player, state, location, description in rows:
+            if not series:
+                series = next((name for name, rx in tab["derived_series"]
+                               if rx.search(description or "")), "")
+            if series and tab["series_regex"].search(series):
+                selected.append((date_str, number, series, player, state, location))
 
         def get_available():
-            return {r[0] for r in conn.execute(
-                "SELECT DISTINCT season FROM matches WHERE year=?", (year,))}
+            return set()
 
-        self._build_match_df(rows, season, get_available)
+        self._build_match_df(selected, tab["season"], get_available,
+                             filter_season=False, year=tab["year"])
 
 
-    def _build_match_df(self, rows, season, get_available_seasons):
+    def _build_match_df(self, rows, season, get_available_seasons,
+                        filter_season=True, year=None):
         """rows: iterable of [date_str, match_number, series_name,
         player_name, report_state, location] (location may be missing for
         older data; a CSV row is a list, a DB row a tuple - both accepted).
@@ -231,7 +232,8 @@ class SportadminGamesAnalyzer:
         # value before we get here in CSV mode).
         if season:
             self.season = season
-            data = [row for row in data if self.season in row[7]]
+            if filter_season:
+                data = [row for row in data if self.season in row[7]]
         else:
             self.season = "alla"
 
@@ -241,12 +243,17 @@ class SportadminGamesAnalyzer:
                 f"no rows found for season {self.season!r}. "
                 f"Seasons present: {', '.join(available) if available else '(none detected)'}")
 
-        # all matches must be within the same year (artificial limitation for pretty_print()
-        years = {row[0].year for row in data}
-        if len(years) > 1:
-            print("ERROR: Too many years")
-            exit(1)
-        self.year = years.pop()
+        # all matches must be within the same year (artificial limitation for
+        # pretty_print()) - unless the caller says which tab year this is,
+        # as a winter tab whose games cross New Year does.
+        if year is not None:
+            self.year = year
+        else:
+            years = {row[0].year for row in data}
+            if len(years) > 1:
+                print("ERROR: Too many years")
+                exit(1)
+            self.year = years.pop()
 
         for row in data:
             print(row)
@@ -292,7 +299,9 @@ class SportadminGamesAnalyzer:
         _build_training_df() is reused unchanged."""
         rows = conn.execute(
             "SELECT date, activity_id, activity_name, player_name, state, "
-            "location, excused, comment FROM training ORDER BY date").fetchall()
+            "location, excused, comment FROM training "
+            f"WHERE {sportadmin_db.COUNTED_TRAINING_SQL} "
+            "AND state IN ('Kommer', 'Kommer ej') ORDER BY date").fetchall()
         self._build_training_df(rows, season)
 
 
@@ -381,9 +390,13 @@ class SportadminGamesAnalyzer:
         directly - see sportadmin_db.py), and avoids spurious "unresolved
         name" warnings in _resolve_narvaro_names() for players who only
         ever appear in a different year's data."""
-        where, params = "", ()
+        # Only training sessions' attendance - the grid also holds games,
+        # cups and kiosk duty since the Sportadmin 3 scraper (NULL = an old
+        # row, which only ever covered training).
+        where = "WHERE (activity_category IS NULL OR activity_category='training')"
+        params = ()
         if self.training_df is not None and len(self.training_df):
-            where = "WHERE date BETWEEN ? AND ?"
+            where += " AND date BETWEEN ? AND ?"
             params = (self.training_df["date"].min().strftime("%Y-%m-%d"),
                       self.training_df["date"].max().strftime("%Y-%m-%d"))
         rows = conn.execute(
@@ -1112,11 +1125,8 @@ if __name__ == "__main__":
     if args.list:
         order = {s: i for i, s in enumerate(SEASONS)}
         if db_mode:
-            pairs = conn.execute(
-                "SELECT DISTINCT season, year FROM matches "
-                "WHERE season IS NOT NULL ORDER BY year, season").fetchall()
-            for season, year in sorted(pairs, key=lambda p: (p[1], order[p[0]])):
-                print(f"{season} {year}")
+            for tab in sorted(load_tabs(), key=lambda t: (t["year"], order[t["season"]])):
+                print(f"{tab['season']} {tab['year']}")
         else:
             seasons = set()
             for f in input_files:
@@ -1144,24 +1154,28 @@ if __name__ == "__main__":
                           for tab in tabs if tab["series_order"]}
 
     if db_mode:
+        # One report per tabs.json tab: the tab, not the database, says
+        # which games and sessions a season is made of.
+        order = {s: i for i, s in enumerate(SEASONS)}
+        units = sorted(tabs, key=lambda t: (t["year"], order[t["season"]]))
         if args.season is not None:
-            units = [(args.season, args.year)]
-        else:
-            order = {s: i for i, s in enumerate(SEASONS)}
-            units = sorted(
-                conn.execute("SELECT DISTINCT season, year FROM matches "
-                             "WHERE season IS NOT NULL").fetchall(),
-                key=lambda p: (p[1], order[p[0]]))
+            units = [t for t in units if (t["season"], t["year"]) == (args.season, args.year)]
+            if not units:
+                parser.error(f"no tabs.json entry for {args.season} {args.year}")
         batch = len(units) > 1
         analyzed = 0
-        for season, year in units:
+        for tab in units:
+            season, year = tab["season"], tab["year"]
             if batch:
                 print(f"\n### {season} {year} ###")
             file_args = argparse.Namespace(**vars(args))
             file_args.input = f"sportadmin_{season}_{year}.db"
+            # --weekdays on the command line wins over the tab's own rule.
+            if args.weekday_set is None:
+                file_args.weekday_set = tab["training_weekdays"]
             sp = SportadminGamesAnalyzer(file_args)
             try:
-                sp.load_from_db(conn, season, year)
+                sp.load_from_db(conn, tab)
             except NoMatchingSeasonError as e:
                 if batch:
                     print(f"WARNING: {e}; skipping")

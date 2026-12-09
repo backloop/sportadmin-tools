@@ -28,6 +28,25 @@ rather than the alphabetically first). Omit it for today's behavior,
 alphabetical. Series present in the data but missing from the list are
 appended after it, alphabetically, so one appearing mid-season still shows
 up; names in the list that the data doesn't have are ignored.
+
+Since the Sportadmin 3 scraper (sa3_scrape.py) stores every game and every
+activity, a tab also says which of them it counts - all optional:
+
+`match_dates` ("YYYY-MM-DD..YYYY-MM-DD"): the dates a tab's games may fall
+on. Defaults to the tab's calendar year, which is what the old season/year
+columns meant; a winter tab spanning New Year spells it out.
+
+`derived_series` ([{"name": ..., "description_pattern": ...}]): gives a game
+that has no series in SportAdmin (a cup, a friendly) a series name when its
+calling's description matches the regex (case-insensitive), so
+series_pattern/series_order and the per-series tables treat it like a
+league series. E.g. Champions Cup games, which SportAdmin files as
+friendlies.
+
+`training_weekdays` ("mån,tis,ons,tor"): only sessions on these weekdays
+count toward the training-attendance report - e.g. to leave out voluntary
+Friday sessions. Omit to count every weekday; the analyzer's --weekdays
+flag overrides it.
 """
 
 import json
@@ -39,6 +58,25 @@ from sportadmin_db import SEASONS
 
 
 SEASON_WEEK_RANGE_RE = re.compile(r"^(\d{2})(\d{2})-(\d{2})(\d{2})$")
+MATCH_DATES_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$")
+
+WEEKDAY_MAP = {"mån": 0, "tis": 1, "ons": 2, "tor": 3, "fre": 4, "lör": 5, "sön": 6}
+
+
+def parse_weekdays(spec):
+    """None -> None (no filter). 'mån,ons' -> {0, 2}. Comma-separated,
+    case-insensitive, whitespace-trimmed 3-letter Swedish abbreviations.
+    Raises ValueError naming the bad token if one isn't recognized."""
+    if not spec:
+        return None
+    days = set()
+    for token in spec.split(","):
+        key = token.strip().lower()
+        if key not in WEEKDAY_MAP:
+            raise ValueError(f"unrecognized weekday {token.strip()!r} "
+                             f"(expected one of: {', '.join(WEEKDAY_MAP)})")
+        days.add(WEEKDAY_MAP[key])
+    return days
 
 
 def parse_season_weeks(spec):
@@ -97,8 +135,25 @@ def load_tabs(path=None):
                               f"list of series names, e.g. [\"A2\", \"A\", \"C4\"]")
         try:
             tab["weeks"] = parse_season_weeks(tab["weeks"])
+            tab["training_weekdays"] = parse_weekdays(tab.get("training_weekdays"))
         except ValueError as e:
             raise ValueError(f"tab {tab!r} in {path!r}: {e}")
+
+        dates = tab.get("match_dates") or f"{tab['year']}-01-01..{tab['year']}-12-31"
+        m = MATCH_DATES_RE.match(dates)
+        if not m or m.group(1) > m.group(2):
+            raise ValueError(f"tab {tab!r} in {path!r}: 'match_dates' must be "
+                             f"YYYY-MM-DD..YYYY-MM-DD, start first")
+        tab["match_dates"] = (m.group(1), m.group(2))
+
+        derived = tab.get("derived_series") or []
+        try:
+            tab["derived_series"] = [(d["name"], re.compile(d["description_pattern"], re.I))
+                                     for d in derived]
+        except (KeyError, TypeError, re.error) as e:
+            raise ValueError(f"tab {tab!r} in {path!r}: 'derived_series' entries need "
+                             f"'name' and a valid 'description_pattern' regex ({e})")
+        tab["series_regex"] = re.compile(tab["series_pattern"])
 
     return tabs
 
