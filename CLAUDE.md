@@ -62,6 +62,12 @@ a wrong call here changes the reported attendance.
   activity with the facts to classify it. Which rows a season counts
   (series, Champions Cup, weekday rules) is decided by `tabs.json` rules in
   the analyzer - change a rule there, never by filtering in the scraper.
+- The repo carries only a minimal hand-written API schema
+  (`sa3_handwritten.py`); never commit the site's full schema. Each scrape
+  checks the hand-written one against the site's current schema and
+  archives that locally in `output_scraper/sa3_schema/` (`sa3_schema.py`).
+  If the check fails, look up the new field numbers in
+  `output_scraper/sa3_schema/latest/proto/` and update `sa3_handwritten.py`.
 - The database (`output_scraper/sportadmin.db`) is the source of truth;
   the CSVs under `output_scraper/old/` are legacy. Scraping is
   incremental and past-only — see README's "sportadmin_scraper.py".

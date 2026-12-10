@@ -35,6 +35,7 @@ from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright
 
 import sa3_api as A
+import sa3_schema
 import sportadmin_db
 from credentials import load_credentials
 from settings import load_settings
@@ -316,6 +317,9 @@ def main():
     ap.add_argument("--headful", action="store_true")
     ap.add_argument("--dump", metavar="JSON", default=None,
                     help="also write every built row to this JSON file (for inspection)")
+    ap.add_argument("--no-schema-check", action="store_true",
+                    help="skip downloading the site's API schema to check the "
+                         "hand-written one against it")
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
 
@@ -337,6 +341,14 @@ def main():
         client = A.Sa3Client(pw, headless=not args.headful)
         try:
             client.login(email, password)
+            if not args.no_schema_check:
+                try:
+                    sa3_schema.verify(client, os.path.join(os.path.dirname(db_path) or ".",
+                                                           "sa3_schema"))
+                except sa3_schema.SchemaMismatch as e:
+                    log.error("%s\nScrape stopped before reading anything. Update "
+                              "sa3_handwritten.py from the archived schema.", e)
+                    sys.exit(1)
             ctx = client.call("GetGroupGamesContext")
             groups = [g for g in ctx["groups"] if period_year(g["period_name"]) in years]
             log.info("periods %s -> groups %s", sorted(years),

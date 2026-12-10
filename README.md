@@ -17,7 +17,7 @@ Sportadmin 3's read-only web API, and analyze who plays, who's available and who
                ▼
  ┌──────────────────────────┐ framed protobuf ┌──────────────────────────────┐
  │ sa3_api.py               │◀───────────────▶│ office.sportadmin.se/club    │
- │ protobuf codec + schema  │                 │ gRPC-Web API (Sportadmin 3)  │
+ │ schema checked each run  │                 │ gRPC-Web API (Sportadmin 3)  │
  │ read-only: Get* calls    │                 └──────────────────────────────┘
  └─────────────┬────────────┘
                ▼
@@ -155,10 +155,12 @@ used to log in like a person; after that every request is made from
 inside the logged-in page, so cookies, origin and CSRF are the site's own.
 
 `sa3_api.py` is **read-only by construction**: it refuses any method not
-named `Get*`. It needs no protobuf library either - it carries a small
-codec and a hand-written schema of just the fields used, taken from the
-schema embedded in the site's JS bundle. A field the site adds later is
-ignored; one it renumbers shows up as a missing value. The endpoints:
+named `Get*`. It encodes and decodes with a small hand-written schema of
+just the fields the scraper reads (`sa3_handwritten.py`) - that is all of
+the API this repo carries. **Each scrape first checks it** against the
+site's current full schema (`sa3_schema.py`, below): a field the scraper
+reads that was renumbered, retyped or removed stops the scrape before
+anything is read. `--no-schema-check` skips that. The endpoints:
 
 | call | gives |
 |---|---|
@@ -262,6 +264,40 @@ finished while rows are pending.
 `excused == "ok"` rows are what the analyzer's "Registrerad närvaro +
 anmäld Kommer ej" attendance curve credits as attendance on top of actual
 Närvaro presence — see below.
+
+
+### sa3_schema.py
+SportAdmin's club pages are built with connect-es / protobuf-es, which
+embed every `.proto` file in the JS bundle as a base64
+`FileDescriptorProto`. At the start of every scrape, after login, the
+scraper fetches the club app's scripts (plain asset GETs - no page is
+rendered), decodes those descriptors and:
+
+- **checks** every field in `sa3_handwritten.py` against them - number,
+  name and wire type. A mismatch stops the scrape. If the bundle carries
+  no schema any more (SportAdmin can change its build any day), it warns
+  and scrapes unverified: the hand-written codec doesn't need it.
+- **archives** the full schema **locally** - never in git - when it differs
+  from the last download, and logs what changed:
+
+      output_scraper/sa3_schema/
+        downloads.log                    every download: time, hash, bundle
+        latest -> 2026-12-10T10-40-23_05090c031bfe
+        2026-12-10T10-40-23_05090c031bfe/
+          SOURCE.txt                     download time, sha256, bundle URLs
+          sa3.binpb                      FileDescriptorSet
+          proto/*.proto                  readable .proto text
+
+  `diff -r` two versions' `proto/` to see exactly what SportAdmin changed.
+  When a check fails, that is where to look up the new field numbers.
+
+It runs on its own too (`pipenv run python3 sa3_schema.py`, or `--js-dir`
+for saved bundles); exit code 0 verified, 1 mismatch, 2 no schema found.
+
+protobuf-es strips each embedded file's imports, so they are rebuilt from
+the types each file references; well-known types the bundle lacks come from
+the protobuf package. When a bundle carries two versions of one file (it
+does: two protovalidate releases), the copy the other files import is kept.
 
 ### sportadmin_analyzer.py
 Reads scraped data and prints player statistics to the console:
