@@ -67,11 +67,21 @@ a wrong call here changes the reported attendance.
   checks the hand-written one against the site's current schema and
   archives that locally in `output_scraper/sa3_schema/` (`sa3_schema.py`).
   If the check fails, look up the new field numbers in
-  `output_scraper/sa3_schema/latest/proto/` and update `sa3_handwritten.py`.
+  `output_scraper/sa3_schema/latest/proto/` and update `sa3_handwritten.py`
+  (then dry-run and compare the diff with the last good one). Don't reach
+  for `--no-schema-check` to get past a failure - it exists for when the
+  bundle can't be fetched, not for a mismatch.
+- The repo is public on GitHub, so anything committed is published: no
+  player names, credentials, scraped data or SportAdmin's internal API.
 - The database (`output_scraper/sportadmin.db`) is the source of truth;
   the CSVs under `output_scraper/old/` are legacy. Scraping is
   incremental and past-only — see README's "sportadmin_scraper.py".
 - `tabs.json` defines the season calendar (which season/year tabs exist,
   their week ranges) and each tab's counting rules (`series_pattern`,
   `match_dates`, `derived_series`, `training_weekdays`, `series_order`).
-- Run everything through `pipenv run`.
+- Run everything through `pipenv run`. Keep the venv on `Pipfile.lock`
+  (`pipenv sync`); add or bump one package with `pipenv upgrade <pkg>` -
+  `pipenv install <pkg>` re-locks and upgrades everything. Playwright
+  needs the browser build matching its locked version: after a Playwright
+  change run `pipenv run playwright install chromium-headless-shell`
+  (plus `chromium` for `--headful`).
